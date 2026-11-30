@@ -9,7 +9,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { installGlobalSoundListeners } from "./lib/sound";
 import { useLauncherStore } from "./stores/useLauncherStore";
-import type { GameRecord, RunningGameStatus } from "./types/game";
+import type { GameRecord, RunningGameStatus, UpdateProgress } from "./types/game";
 
 export function App() {
   const isTauriRuntime =
@@ -23,6 +23,7 @@ export function App() {
     clearToast,
     bootstrap,
     setRunningGame,
+    setUpdateProgress,
     upsertLocalGame,
     refreshGames,
   } = useLauncherStore();
@@ -46,13 +47,17 @@ export function App() {
     const unlistenMeta = listen<GameRecord>("game-metadata-updated", (ev) => {
       upsertLocalGame(ev.payload);
     });
+    const unlistenUpdate = listen<UpdateProgress>("update-download-progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    });
 
     return () => {
       unlistenStart.then((f) => f()).catch(() => {});
       unlistenEnd.then((f) => f()).catch(() => {});
       unlistenMeta.then((f) => f()).catch(() => {});
+      unlistenUpdate.then((f) => f()).catch(() => {});
     };
-  }, [isTauriRuntime, bootstrap, setRunningGame, upsertLocalGame, refreshGames]);
+  }, [isTauriRuntime, bootstrap, setRunningGame, setUpdateProgress, upsertLocalGame, refreshGames]);
 
   const selectedGame = useMemo(
     () => games.find((g) => g.id === selectedGameId) ?? null,

@@ -9,6 +9,7 @@ import type {
   SecretStatus,
   SyncSummary,
   UpdateGameInput,
+  UpdateInfo,
 } from "../types/game";
 
 export const api = {
@@ -98,4 +99,17 @@ export const api = {
 
   connectSyncGog: (codeOrUrl?: string) =>
     invoke<SyncSummary>("connect_sync_gog", { codeOrUrl }),
+
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+
+  installAppUpdate: (
+    installerUrl: string,
+    installerName: string,
+    checksumUrl?: string | null
+  ) =>
+    invoke<void>("install_app_update", {
+      installerUrl,
+      installerName,
+      checksumUrl: checksumUrl ?? null,
+    }),
 };

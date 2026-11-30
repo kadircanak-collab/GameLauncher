@@ -13,6 +13,8 @@ import type {
   SortBy,
   SourceFilter,
   UpdateGameInput,
+  UpdateInfo,
+  UpdateProgress,
 } from "../types/game";
 
 function loadStoredBool(key: string, fallback: boolean): boolean {
@@ -57,6 +59,11 @@ interface LauncherStore {
   lastScanSummary: ScanSummary | null;
   toast: { kind: "info" | "success" | "error"; message: string } | null;
 
+  updateInfo: UpdateInfo | null;
+  isCheckingUpdate: boolean;
+  isInstallingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
+
   toggleSound: () => void;
   toggleTypingSound: () => void;
   setActiveTab: (tab: ActiveTab) => void;
@@ -67,11 +74,14 @@ interface LauncherStore {
   setSourceFilter: (f: SourceFilter) => void;
   setSortBy: (s: SortBy) => void;
   setRunningGame: (r: RunningGameStatus | null) => void;
+  setUpdateProgress: (p: UpdateProgress | null) => void;
   upsertLocalGame: (game: GameRecord) => void;
   showToast: (kind: "info" | "success" | "error", message: string) => void;
   clearToast: () => void;
 
   bootstrap: () => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<UpdateInfo | null>;
+  installUpdate: () => Promise<void>;
   refreshGames: () => Promise<void>;
   refreshCandidates: () => Promise<void>;
   refreshAccounts: () => Promise<void>;
@@ -113,6 +123,11 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   lastScanSummary: null,
   toast: null,
 
+  updateInfo: null,
+  isCheckingUpdate: false,
+  isInstallingUpdate: false,
+  updateProgress: null,
+
   toggleSound: () => {
     const next = !get().soundEnabled;
     soundEngine.enabled = next;
@@ -145,6 +160,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   setSourceFilter: (sourceFilter) => set({ sourceFilter }),
   setSortBy: (sortBy) => set({ sortBy }),
   setRunningGame: (runningGame) => set({ runningGame }),
+  setUpdateProgress: (updateProgress) => set({ updateProgress }),
   upsertLocalGame: (updated) =>
     set((s) => ({
       games: s.games.some((g) => g.id === updated.id)
@@ -185,6 +201,9 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         dismissedCount,
         isLoading: false,
       });
+
+      // Silent background update check via GitHub Releases
+      get().checkForUpdates(true).catch(() => {});
 
       // Automatic background local scan + auto-repair legacy Epic hex-IDs + automatic metadata enrichment
       (async () => {
@@ -408,6 +427,43 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
       get().showToast("info", "Oynama süresi oturumu kaydedildi.");
     } catch (err) {
       get().showToast("error", String(err));
+    }
+  },
+
+  checkForUpdates: async (silent = false) => {
+    set({ isCheckingUpdate: true });
+    try {
+      const info = await api.checkForUpdates();
+      set({ updateInfo: info, isCheckingUpdate: false });
+      if (!silent) {
+        if (info.updateAvailable) {
+          get().showToast("info", `Yeni sürüm mevcut: v${info.latestVersion}`);
+        } else {
+          get().showToast("success", `GameLauncher güncel (v${info.currentVersion}).`);
+        }
+      }
+      return info;
+    } catch (err) {
+      set({ isCheckingUpdate: false });
+      if (!silent) {
+        get().showToast("error", `Güncelleme kontrolü başarısız: ${String(err)}`);
+      }
+      return null;
+    }
+  },
+
+  installUpdate: async () => {
+    const info = get().updateInfo;
+    if (!info?.installerUrl || !info.installerName) {
+      get().showToast("error", "İndirilebilir kurulum dosyası bulunamadı.");
+      return;
+    }
+    set({ isInstallingUpdate: true, updateProgress: { downloadedBytes: 0, totalBytes: 0, percent: 0, stage: "downloading" } });
+    try {
+      await api.installAppUpdate(info.installerUrl, info.installerName, info.checksumUrl);
+    } catch (err) {
+      set({ isInstallingUpdate: false, updateProgress: null });
+      get().showToast("error", `Güncelleme hatası: ${String(err)}`);
     }
   },
 }));

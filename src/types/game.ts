@@ -126,6 +126,26 @@ export interface RunningGameStatus {
   elapsedSeconds: number;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  installerName: string | null;
+  installerUrl: string | null;
+  installerSizeBytes: number | null;
+  checksumUrl: string | null;
+  publishedAt: string | null;
+}
+
+export interface UpdateProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  stage: "downloading" | "verifying" | "launching" | string;
+}
+
 export type ActiveTab = "library" | "scanner" | "settings";
 export type InstallFilter = "all" | "installed" | "uninstalled" | "favorites";
 export type SourceFilter = "all" | GameSource;

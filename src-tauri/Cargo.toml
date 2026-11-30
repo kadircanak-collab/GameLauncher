@@ -30,6 +30,7 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 urlencoding = "2"
 directories = "5"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -17,6 +17,7 @@ use crate::integrations::secrets::{
 use crate::runtime::disk_size::compute_dir_size_bytes;
 use crate::runtime::launcher::{launch_game_process, open_folder_in_explorer};
 use crate::runtime::tracker::PlaytimeTracker;
+use crate::runtime::updater::{self, UpdateInfo};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -429,6 +430,21 @@ async fn connect_sync_gog(
     integrations::gog_api::connect_and_sync_gog(&state.db, code_or_url).await
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfo, String> {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    installer_url: String,
+    installer_name: String,
+    checksum_url: Option<String>,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, installer_url, installer_name, checksum_url).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let database = Database::init().expect("SQLite veritabanı başlatılamadı");
@@ -535,6 +551,8 @@ pub fn run() {
             login_gog_oauth,
             get_gog_auth_url,
             connect_sync_gog,
+            check_for_updates,
+            install_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("GameLauncher başlatılırken hata oluştu");

@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
   ExternalLink,
   KeyRound,
   Lock,
@@ -15,7 +16,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { useState } from "react";
-import { formatRelativeDate } from "../lib/format";
+import { formatBytes, formatRelativeDate } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useLauncherStore } from "../stores/useLauncherStore";
 
@@ -25,10 +26,16 @@ export function SettingsView() {
     secretStatus,
     dismissedCount,
     isScanning,
+    updateInfo,
+    isCheckingUpdate,
+    isInstallingUpdate,
+    updateProgress,
     refreshAccounts,
     refreshGames,
     enrichAllMissing,
     restoreDismissedGames,
+    checkForUpdates,
+    installUpdate,
     showToast,
   } = useLauncherStore();
 
@@ -553,6 +560,101 @@ export function SettingsView() {
           </button>
         </div>
       </form>
+
+      {/* App Auto-Update Card (GitHub Releases + SHA-256 Verification) */}
+      <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Download className="w-4 h-4 text-[#3898db]" />
+              <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
+              <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
+                v{updateInfo?.currentVersion ?? "0.1.1"}
+              </span>
+              {updateInfo?.updateAvailable && (
+                <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">
+                  Yeni Sürüm: v{updateInfo.latestVersion}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-[#8ea3b8]">
+              GitHub Releases üzerinden yeni sürümleri kontrol eder, indirme sonrası{" "}
+              <strong className="text-[#e6edf5]">SHA-256 bütünlük doğrulaması</strong> yapıp
+              kurulumu doğrudan başlatır.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isCheckingUpdate || isInstallingUpdate}
+              onClick={() => checkForUpdates(false)}
+              className="px-3.5 py-2 rounded-md text-xs font-semibold bg-[#131920] hover:bg-[#1e2a36] text-[#e6edf5] border border-[#2a3b4e] hover:border-[#3898db]/60 flex items-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-[#3898db] ${isCheckingUpdate ? "animate-spin" : ""}`}
+              />
+              {isCheckingUpdate ? "Kontrol Ediliyor..." : "Güncellemeleri Kontrol Et"}
+            </button>
+
+            {updateInfo?.updateAvailable && updateInfo.installerUrl && (
+              <button
+                type="button"
+                disabled={isInstallingUpdate}
+                onClick={() => installUpdate()}
+                className="px-4 py-2 rounded-md text-xs font-semibold steam-play-btn text-white flex items-center gap-1.5 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {isInstallingUpdate
+                  ? "İndiriliyor..."
+                  : `v${updateInfo.latestVersion} İndir ve Kur`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isInstallingUpdate && updateProgress && (
+          <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3 space-y-2">
+            <div className="flex items-center justify-between text-xs text-[#c4d3e2]">
+              <span>
+                {updateProgress.stage === "verifying"
+                  ? "SHA-256 güvenlik doğrulaması yapılıyor..."
+                  : updateProgress.stage === "launching"
+                    ? "Doğrulandı! Kurulum başlatılıyor..."
+                    : `İndiriliyor (${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)})`}
+              </span>
+              <span className="font-mono font-semibold text-[#4da8e8]">
+                %{updateProgress.percent}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-[#172029] overflow-hidden">
+              <div
+                className="h-full bg-[#3898db] transition-all duration-200"
+                style={{ width: `${updateProgress.percent}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {updateInfo?.updateAvailable && (
+          <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#8ea3b8]">
+            <span>
+              Boyut:{" "}
+              <strong className="text-[#e6edf5]">
+                {formatBytes(updateInfo.installerSizeBytes)}
+              </strong>{" "}
+              {updateInfo.checksumUrl ? "• SHA-256 doğrulamalı" : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => openUrl(updateInfo.releaseUrl)}
+              className="text-[#3898db] hover:text-[#4da8e8] hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              Sürüm Notlarını GitHub&apos;da Gör <ExternalLink className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Dismissed / Permanently Removed Games Card */}
       <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
