@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
@@ -40,8 +40,8 @@ impl PlaytimeTracker {
         })
     }
 
-    /// Starts lightweight background monitoring for a launched game.
-    /// Polls every 4 seconds using minimal CPU and writes exact session duration to SQLite on exit.
+    /// Starts lightweight background monitoring for a launched game on a dedicated OS thread
+    /// (never blocking Tokio or the UI thread). Restores GameLauncher smoothly when the game exits.
     pub fn start_tracking(
         &self,
         app: AppHandle,
@@ -85,23 +85,26 @@ impl PlaytimeTracker {
 
         let active_ref = Arc::clone(&self.active);
 
-        tauri::async_runtime::spawn(async move {
+        std::thread::spawn(move || {
             let mut sys = System::new();
-            let refresh_kind = ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
+            let refresh_kind =
+                ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
 
-            // Give URI-launched games (Steam/Epic) up to 45 seconds to spawn their real process
+            // Give URI-launched games (Steam/Epic/Xbox) up to 60 seconds to spawn their real process
             let mut ever_seen = pid.is_some();
             let mut startup_checks = 0u32;
             let mut missed_checks = 0u32;
 
             loop {
-                tokio::time::sleep(Duration::from_secs(4)).await;
+                std::thread::sleep(Duration::from_secs(4));
 
-                // Stop if user manually stopped or another session replaced this one
                 let still_current = active_ref
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|s| s.game_id == game_id && s.started_at == started_at))
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|s| s.game_id == game_id && s.started_at == started_at)
+                    })
                     .unwrap_or(false);
                 if !still_current {
                     return;
@@ -109,20 +112,19 @@ impl PlaytimeTracker {
 
                 sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
-                let running = is_game_running(&sys, pid, exe_name.as_deref(), install_dir_lower.as_deref());
+                let running =
+                    is_game_running(&sys, pid, exe_name.as_deref(), install_dir_lower.as_deref());
 
                 if running {
                     ever_seen = true;
                     missed_checks = 0;
                 } else if !ever_seen {
                     startup_checks += 1;
-                    // If launched via Steam/Epic URI and no exe path matched after 45s, stop polling gracefully
-                    if startup_checks >= 12 {
+                    if startup_checks >= 15 {
                         break;
                     }
                 } else {
                     missed_checks += 1;
-                    // Two consecutive misses (8s grace for launcher -> game handoff) confirms exit
                     if missed_checks >= 2 {
                         break;
                     }
@@ -148,6 +150,11 @@ impl PlaytimeTracker {
             }
 
             let _ = app.emit("game-session-ended", &game_id);
+
+            // Gently restore GameLauncher window when the game closes
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+            }
         });
     }
 

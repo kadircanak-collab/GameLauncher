@@ -1,17 +1,26 @@
 use crate::db::models::GameRecord;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const DETACHED_PROCESS: u32 = 0x00000008;
+#[cfg(target_os = "windows")]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
-/// Launches a game via its direct executable, Riot Client CLI args, or platform URI
-/// (steam://, com.epicgames.launcher://, etc.). Returns spawned OS PID if launched directly.
-pub fn launch_game_process(game: &GameRecord) -> Result<Option<u32>, String> {
-    // Handle Riot Client custom launch URI: riotclient://<product>/<patchline>?exe=<encoded_exe>
+/// Launches a game cleanly on Windows:
+/// - Steam / Epic URIs -> native Win32 ShellExecuteW via `tauri_plugin_opener` (never `cmd /C start`,
+///   which corrupts `%3A` and `&` in Epic URIs!).
+/// - Xbox / Store (`gamelaunchhelper.exe`) -> native ShellExecuteW so Gaming Services activation works.
+/// - Riot Games -> detached `RiotClientServices.exe --launch-product=... --launch-patchline=...`.
+/// - Standalone / GOG / 3rd-party `.exe` -> fully detached Windows process with null stdio so
+///   games never inherit parent pipes or freeze on a black screen.
+pub fn launch_game_process(app: &AppHandle, game: &GameRecord) -> Result<Option<u32>, String> {
+    // 1. Riot Client custom launch URI
     if let Some(ref uri) = game.launch_uri {
         if let Some(rest) = uri.strip_prefix("riotclient://") {
             let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
@@ -24,11 +33,18 @@ pub fn launch_game_process(game: &GameRecord) -> Result<Option<u32>, String> {
                 .unwrap_or_else(|| r"C:\Riot Games\Riot Client\RiotClientServices.exe".into());
 
             if Path::new(&rc_exe).exists() {
-                let child = Command::new(&rc_exe)
-                    .args([
-                        format!("--launch-product={product}"),
-                        format!("--launch-patchline={patchline}"),
-                    ])
+                let mut cmd = Command::new(&rc_exe);
+                cmd.args([
+                    format!("--launch-product={product}"),
+                    format!("--launch-patchline={patchline}"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+                let child = cmd
                     .spawn()
                     .map_err(|e| format!("Riot Client başlatılamadı: {e}"))?;
                 return Ok(Some(child.id()));
@@ -36,29 +52,29 @@ pub fn launch_game_process(game: &GameRecord) -> Result<Option<u32>, String> {
         }
     }
 
-    // Prefer direct executable for custom, GOG, Xbox (gamelaunchhelper), and direct Epic installs
-    if let Some(ref exe) = game.executable_path {
-        let exe_path = Path::new(exe);
-        if exe_path.exists()
-            && (matches!(game.source.as_str(), "custom" | "gog" | "xbox")
-                || game.launch_uri.is_none())
-        {
-            let mut cmd = Command::new(exe_path);
-            if let Some(parent) = exe_path.parent() {
-                cmd.current_dir(parent);
+    // 2. Xbox / Microsoft Store games -> launch via Windows Shell (ShellExecuteW)
+    if game.source == "xbox" {
+        if let Some(ref exe) = game.executable_path {
+            if Path::new(exe).exists() {
+                app.opener()
+                    .open_path(exe, None::<&str>)
+                    .map_err(|e| format!("Xbox oyunu başlatılamadı ({exe}): {e}"))?;
+                return Ok(None);
             }
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("Oyun çalıştırılamadı ({exe}): {e}"))?;
-            return Ok(Some(child.id()));
         }
     }
 
-    if let Some(ref uri) = game.launch_uri {
-        open_uri_windows(uri)?;
-        return Ok(None);
+    // 3. Steam / Epic platform URIs -> native ShellExecuteW (preserves %3A and & params intact!)
+    if matches!(game.source.as_str(), "steam" | "epic") {
+        if let Some(ref uri) = game.launch_uri {
+            app.opener()
+                .open_url(uri, None::<&str>)
+                .map_err(|e| format!("Platform bağlantısı açılamadı ({uri}): {e}"))?;
+            return Ok(None);
+        }
     }
 
+    // 4. Direct executable for custom / GOG / Epic without URI -> detached process with null stdio
     if let Some(ref exe) = game.executable_path {
         let exe_path = Path::new(exe);
         if exe_path.exists() {
@@ -66,11 +82,25 @@ pub fn launch_game_process(game: &GameRecord) -> Result<Option<u32>, String> {
             if let Some(parent) = exe_path.parent() {
                 cmd.current_dir(parent);
             }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("Oyun çalıştırılamadı ({exe}): {e}"))?;
             return Ok(Some(child.id()));
         }
+    }
+
+    // 5. Fallback to any launch URI via ShellExecuteW
+    if let Some(ref uri) = game.launch_uri {
+        app.opener()
+            .open_url(uri, None::<&str>)
+            .map_err(|e| format!("Bağlantı açılamadı ({uri}): {e}"))?;
+        return Ok(None);
     }
 
     Err("Bu oyun için çalıştırılabilir dosya veya başlatma bağlantısı bulunamadı.".into())
@@ -85,25 +115,11 @@ pub fn open_folder_in_explorer(path: &str) -> Result<(), String> {
     {
         Command::new("explorer.exe")
             .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Explorer açılamadı: {e}"))?;
     }
     Ok(())
-}
-
-pub fn open_uri_windows(uri: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "", uri])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Bağlantı açılamadı ({uri}): {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = uri;
-        Err("Yalnızca Windows desteklenir".into())
-    }
 }

@@ -179,13 +179,14 @@ async fn launch_game(
         .get_game(&game_id)?
         .ok_or_else(|| "Oyun bulunamadı".to_string())?;
 
+    let app_for_launch = app.clone();
     let game_for_launch = game.clone();
-    let pid = tokio::task::spawn_blocking(move || launch_game_process(&game_for_launch))
+    let pid = tokio::task::spawn_blocking(move || launch_game_process(&app_for_launch, &game_for_launch))
         .await
         .map_err(|e| format!("Başlatma görevi hatası: {e}"))??;
 
     state.tracker.start_tracking(
-        app,
+        app.clone(),
         Arc::clone(&state.db),
         game.id.clone(),
         game.title.clone(),
@@ -193,6 +194,12 @@ async fn launch_game(
         game.executable_path.clone(),
         game.install_path.clone(),
     );
+
+    // Minimize GameLauncher smoothly when a game launches so WebView2 releases GPU/fullscreen focus
+    // (prevents D3D12/Vulkan black-screen contention on hybrid GPUs and reduces RAM/GPU usage).
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
 
     state
         .tracker
