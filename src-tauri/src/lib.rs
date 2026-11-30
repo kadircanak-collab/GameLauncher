@@ -169,7 +169,7 @@ fn ignore_scan_candidate(state: State<'_, AppState>, candidate_id: String) -> Re
 }
 
 #[tauri::command]
-fn launch_game(
+async fn launch_game(
     app: AppHandle,
     state: State<'_, AppState>,
     game_id: String,
@@ -179,7 +179,10 @@ fn launch_game(
         .get_game(&game_id)?
         .ok_or_else(|| "Oyun bulunamadı".to_string())?;
 
-    let pid = launch_game_process(&game)?;
+    let game_for_launch = game.clone();
+    let pid = tokio::task::spawn_blocking(move || launch_game_process(&game_for_launch))
+        .await
+        .map_err(|e| format!("Başlatma görevi hatası: {e}"))??;
 
     state.tracker.start_tracking(
         app,

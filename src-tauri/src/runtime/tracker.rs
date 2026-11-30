@@ -85,7 +85,7 @@ impl PlaytimeTracker {
 
         let active_ref = Arc::clone(&self.active);
 
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut sys = System::new();
             let refresh_kind = ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
 
