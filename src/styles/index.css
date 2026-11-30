@@ -1,0 +1,211 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --app-bg: #0f1419;
+  --sidebar-bg: #131920;
+  --topbar-bg: #121820;
+  --surface-bg: #172029;
+  --surface-border: #232f3d;
+  --input-bg: #0c1015;
+  --input-border: #202b38;
+  --accent: #3898db;
+  --accent-hover: #4da8e8;
+  --text-primary: #e6edf5;
+  --text-secondary: #8ea3b8;
+  --text-muted: #5f7489;
+  --scroll-track: #0c1015;
+  --scroll-thumb: #243140;
+  --scroll-thumb-hover: #35475c;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Inter, sans-serif;
+    background-color: var(--app-bg);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scroll-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 999px;
+    transition: background-color 200ms ease;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--scroll-thumb-hover);
+  }
+}
+
+/* ==========================================================================
+   Hardware-Accelerated Spring Keyframes & Micro-Interactions
+   ========================================================================== */
+
+@keyframes cardIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes viewIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes backdropCrossfade {
+  0% {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes modalIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toastIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(14px, 10px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-card-in {
+  animation: cardIn 380ms var(--ease-spring) backwards;
+  will-change: transform, opacity;
+}
+
+.animate-view-in {
+  animation: viewIn 300ms var(--ease-spring) both;
+}
+
+.animate-backdrop-fade {
+  animation: backdropCrossfade 520ms var(--ease-spring) both;
+  will-change: transform, opacity;
+}
+
+.animate-modal-in {
+  animation: modalIn 240ms var(--ease-spring) both;
+}
+
+.animate-toast-in {
+  animation: toastIn 280ms var(--ease-spring) both;
+}
+
+.spring-transition {
+  transition-timing-function: var(--ease-spring);
+}
+
+/* ==========================================================================
+   Subtle Cover Art Hover Light-Sweep Sheen
+   ========================================================================== */
+
+.card-shine {
+  position: relative;
+  overflow: hidden;
+}
+
+.card-shine::after {
+  content: "";
+  position: absolute;
+  inset: -40%;
+  background: linear-gradient(
+    115deg,
+    transparent 36%,
+    rgba(255, 255, 255, 0.09) 50%,
+    transparent 64%
+  );
+  transform: translate3d(-120%, 0, 0);
+  transition: transform 680ms var(--ease-spring);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.card-shine:hover::after {
+  transform: translate3d(120%, 0, 0);
+}
+
+/* ==========================================================================
+   Steam Deep Dusk Shadows & Action Buttons
+   ========================================================================== */
+
+.steam-card-shadow {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+}
+
+.steam-card-shadow:hover {
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.58);
+}
+
+.steam-play-btn {
+  background: linear-gradient(180deg, #6db634 0%, #5ba32b 100%);
+  box-shadow: 0 2px 10px rgba(91, 163, 43, 0.22);
+  transition:
+    transform 160ms var(--ease-spring),
+    box-shadow 240ms var(--ease-spring),
+    filter 180ms ease;
+}
+
+.steam-play-btn:hover {
+  filter: brightness(1.07);
+  box-shadow: 0 4px 18px rgba(109, 182, 52, 0.38);
+}
+
+.steam-install-btn {
+  background: linear-gradient(180deg, #4da8e8 0%, #3898db 100%);
+  box-shadow: 0 2px 10px rgba(56, 152, 219, 0.2);
+  transition:
+    transform 160ms var(--ease-spring),
+    box-shadow 240ms var(--ease-spring),
+    filter 180ms ease;
+}
+
+.steam-install-btn:hover {
+  filter: brightness(1.06);
+  box-shadow: 0 4px 16px rgba(77, 168, 232, 0.34);
+}

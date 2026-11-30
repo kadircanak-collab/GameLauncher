@@ -1,0 +1,259 @@
+use crate::db::models::{GameMetadata, NewGameInput};
+use crate::scanners::DiscoveredGame;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "windows")]
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+#[cfg(target_os = "windows")]
+use winreg::RegKey;
+
+/// Non-game Steam tools/runtimes that should never pollute the game library
+const IGNORED_STEAM_APPIDS: &[&str] = &[
+    "228980",  // Steamworks Common Redistributables
+    "1070560", // Steam Linux Runtime
+    "1391110", // Steam Linux Runtime - Soldier
+    "1628350", // Steam Linux Runtime - Sniper
+    "1493710", // Proton Experimental
+    "250820",  // SteamVR
+];
+
+pub fn scan_steam_games() -> Vec<DiscoveredGame> {
+    let Some(steam_root) = detect_steam_root() else {
+        return Vec::new();
+    };
+
+    let library_dirs = parse_library_folders(&steam_root);
+    let mut seen_appids = HashSet::new();
+    let mut results = Vec::new();
+
+    for lib_dir in library_dirs {
+        let steamapps = lib_dir.join("steamapps");
+        if !steamapps.exists() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&steamapps) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Some(game) = parse_acf_manifest(&content, &steamapps) {
+                    if let Some(ref ext_id) = game.input.external_id {
+                        if seen_appids.insert(ext_id.clone()) {
+                            results.push(game);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn detect_steam_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam") {
+            if let Ok(path) = hkcu.get_value::<String, _>("SteamPath") {
+                let pb = PathBuf::from(path.replace('/', "\\"));
+                if pb.exists() {
+                    return Some(pb);
+                }
+            }
+        }
+        if let Ok(hklm) =
+            RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\WOW6432Node\Valve\Steam")
+        {
+            if let Ok(path) = hklm.get_value::<String, _>("InstallPath") {
+                let pb = PathBuf::from(path);
+                if pb.exists() {
+                    return Some(pb);
+                }
+            }
+        }
+    }
+
+    for fallback in [
+        r"C:\Program Files (x86)\Steam",
+        r"C:\Program Files\Steam",
+        r"D:\Steam",
+        r"E:\Steam",
+    ] {
+        let pb = PathBuf::from(fallback);
+        if pb.join("steamapps").exists() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+pub fn parse_library_folders(steam_root: &Path) -> Vec<PathBuf> {
+    let mut libs = vec![steam_root.to_path_buf()];
+    let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
+    let Ok(content) = fs::read_to_string(&vdf_path) else {
+        return libs;
+    };
+
+    for path in extract_vdf_library_paths(&content) {
+        let pb = PathBuf::from(path);
+        if pb.exists() && !libs.iter().any(|l| l.eq_ignore_ascii_case(&pb)) {
+            libs.push(pb);
+        }
+    }
+    libs
+}
+
+pub fn extract_vdf_library_paths(content: &str) -> Vec<String> {
+    let re = Regex::new(r#""path"\s+"([^"]+)""#).unwrap();
+    let mut out = Vec::new();
+    for cap in re.captures_iter(content) {
+        if let Some(m) = cap.get(1) {
+            out.push(m.as_str().replace("\\\\", "\\"));
+        }
+    }
+    out
+}
+
+pub fn parse_acf_manifest(content: &str, steamapps_dir: &Path) -> Option<DiscoveredGame> {
+    let appid = extract_vdf_field(content, "appid")?;
+    let name = extract_vdf_field(content, "name")?;
+    let installdir = extract_vdf_field(content, "installdir")?;
+
+    if IGNORED_STEAM_APPIDS.contains(&appid.as_str()) {
+        return None;
+    }
+    let name_lower = name.to_lowercase();
+    if name_lower.contains("steamworks common redistributables")
+        || name_lower.starts_with("proton ")
+        || name_lower.starts_with("steam linux runtime")
+        || name_lower.contains("dedicated server")
+    {
+        return None;
+    }
+
+    let size_bytes = extract_vdf_field(content, "SizeOnDisk")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v > 0);
+
+    let last_played_at = extract_vdf_field(content, "LastPlayed")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&ts| ts > 0)
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+        .map(|dt| dt.to_rfc3339());
+
+    let install_path = steamapps_dir.join("common").join(&installdir);
+    let install_path_str = install_path.to_string_lossy().to_string();
+
+    let metadata = GameMetadata {
+        cover_url: Some(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"
+        )),
+        hero_url: Some(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
+        )),
+        logo_url: Some(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png"
+        )),
+        ..Default::default()
+    };
+
+    Some(DiscoveredGame {
+        input: NewGameInput {
+            title: name,
+            source: "steam".into(),
+            external_id: Some(appid.clone()),
+            install_path: Some(install_path_str),
+            executable_path: None,
+            launch_uri: Some(format!("steam://rungameid/{appid}")),
+            is_installed: true,
+            disk_size_bytes: size_bytes,
+            playtime_seconds: 0,
+            last_played_at,
+        },
+        initial_metadata: Some(metadata),
+    })
+}
+
+fn extract_vdf_field(content: &str, key: &str) -> Option<String> {
+    let pattern = format!(r#"(?i)"{}"\s+"([^"]*)""#, regex::escape(key));
+    let re = Regex::new(&pattern).ok()?;
+    re.captures(content)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().replace("\\\\", "\\"))
+}
+
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqIgnoreCase for PathBuf {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_vdf_library_paths() {
+        let sample = r#"
+        "libraryfolders"
+        {
+            "0" { "path" "C:\\Program Files (x86)\\Steam" }
+            "1" { "path" "D:\\SteamLibrary" }
+        }
+        "#;
+        let paths = extract_vdf_library_paths(sample);
+        assert_eq!(
+            paths,
+            vec![r"C:\Program Files (x86)\Steam", r"D:\SteamLibrary"]
+        );
+    }
+
+    #[test]
+    fn test_parse_acf_manifest() {
+        let sample = r#"
+        "AppState"
+        {
+            "appid"     "1091500"
+            "name"      "Cyberpunk 2077"
+            "installdir" "Cyberpunk 2077"
+            "SizeOnDisk" "72345678901"
+            "LastPlayed" "1730000000"
+        }
+        "#;
+        let g = parse_acf_manifest(sample, Path::new(r"D:\SteamLibrary\steamapps")).unwrap();
+        assert_eq!(g.input.title, "Cyberpunk 2077");
+        assert_eq!(g.input.external_id.as_deref(), Some("1091500"));
+        assert_eq!(g.input.disk_size_bytes, Some(72345678901));
+        assert!(g.initial_metadata.unwrap().cover_url.unwrap().contains("1091500"));
+    }
+
+    #[test]
+    fn test_skips_steamworks_redist() {
+        let sample = r#"
+        "AppState"
+        {
+            "appid" "228980"
+            "name" "Steamworks Common Redistributables"
+            "installdir" "Steamworks Shared"
+        }
+        "#;
+        assert!(parse_acf_manifest(sample, Path::new(r"C:\Steam\steamapps")).is_none());
+    }
+}

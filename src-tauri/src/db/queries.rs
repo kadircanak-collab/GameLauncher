@@ -1,0 +1,817 @@
+use crate::db::models::{
+    normalize_title, ConnectedAccount, GameMetadata, GameRecord, NewGameInput, PlaySession,
+    ScanCandidate, UpdateGameInput,
+};
+use crate::db::Database;
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension, Row};
+use uuid::Uuid;
+
+fn map_game_row(row: &Row) -> rusqlite::Result<GameRecord> {
+    let genres_json: String = row.get::<_, Option<String>>(28)?.unwrap_or_else(|| "[]".into());
+    let genres: Vec<String> = serde_json::from_str(&genres_json).unwrap_or_default();
+
+    Ok(GameRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        normalized_title: row.get(2)?,
+        source: row.get(3)?,
+        external_id: row.get(4)?,
+        install_path: row.get(5)?,
+        executable_path: row.get(6)?,
+        launch_uri: row.get(7)?,
+        is_installed: row.get::<_, i64>(8)? != 0,
+        disk_size_bytes: row.get(9)?,
+        playtime_seconds: row.get(10)?,
+        last_played_at: row.get(11)?,
+        added_at: row.get(12)?,
+        favorite: row.get::<_, i64>(13)? != 0,
+        hidden: row.get::<_, i64>(14)? != 0,
+        notes: row.get(15)?,
+        metadata: GameMetadata {
+            steamgriddb_id: row.get(16)?,
+            igdb_id: row.get(17)?,
+            cover_url: row.get(18)?,
+            cover_local_path: row.get(19)?,
+            hero_url: row.get(20)?,
+            hero_local_path: row.get(21)?,
+            logo_url: row.get(22)?,
+            logo_local_path: row.get(23)?,
+            metacritic_score: row.get(24)?,
+            metacritic_url: row.get(25)?,
+            hltb_main_hours: row.get(26)?,
+            hltb_extra_hours: row.get(27)?,
+            hltb_completionist_hours: row.get(29)?,
+            summary: row.get(30)?,
+            genres,
+            release_date: row.get(31)?,
+            developer: row.get(32)?,
+            updated_at: row.get(33)?,
+            estimated_size_bytes: row.get(34)?,
+        },
+    })
+}
+
+const SELECT_GAME_JOIN: &str = r#"
+    SELECT
+        g.id, g.title, g.normalized_title, g.source, g.external_id,
+        g.install_path, g.executable_path, g.launch_uri, g.is_installed,
+        g.disk_size_bytes, g.playtime_seconds, g.last_played_at, g.added_at,
+        g.favorite, g.hidden, g.notes,
+        m.steamgriddb_id, m.igdb_id, m.cover_url, m.cover_local_path,
+        m.hero_url, m.hero_local_path, m.logo_url, m.logo_local_path,
+        m.metacritic_score, m.metacritic_url, m.hltb_main_hours, m.hltb_extra_hours,
+        m.genres_json, m.hltb_completionist_hours, m.summary, m.release_date,
+        m.developer, m.updated_at, m.estimated_size_bytes
+    FROM games g
+    LEFT JOIN game_metadata m ON m.game_id = g.id
+"#;
+
+impl Database {
+    pub fn list_games(&self, include_hidden: bool) -> Result<Vec<GameRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let sql = if include_hidden {
+            format!("{SELECT_GAME_JOIN} ORDER BY g.favorite DESC, g.is_installed DESC, g.title COLLATE NOCASE ASC")
+        } else {
+            format!("{SELECT_GAME_JOIN} WHERE g.hidden = 0 ORDER BY g.favorite DESC, g.is_installed DESC, g.title COLLATE NOCASE ASC")
+        };
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], map_game_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn get_game(&self, id: &str) -> Result<Option<GameRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let sql = format!("{SELECT_GAME_JOIN} WHERE g.id = ?1");
+        conn.query_row(&sql, params![id], map_game_row)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Upsert game by (source, external_id), install_path, or normalized_title+source.
+    /// Returns (game_id, was_inserted).
+    pub fn upsert_game(&self, input: &NewGameInput) -> Result<(String, bool), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let norm = normalize_title(&input.title);
+
+        let existing_id: Option<String> = {
+            let mut found: Option<String> = None;
+            if let Some(ref ext_id) = input.external_id {
+                found = conn
+                    .query_row(
+                        "SELECT id FROM games WHERE source = ?1 AND external_id = ?2",
+                        params![input.source, ext_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+            }
+            if found.is_none() {
+                if let Some(ref path) = input.install_path {
+                    found = conn
+                        .query_row(
+                            "SELECT id FROM games WHERE lower(install_path) = lower(?1)",
+                            params![path],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            if found.is_none() && !norm.is_empty() {
+                found = conn
+                    .query_row(
+                        "SELECT id FROM games WHERE source = ?1 AND normalized_title = ?2",
+                        params![input.source, norm],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+            }
+            found
+        };
+
+        if let Some(id) = existing_id {
+            // Merge carefully without erasing existing installed status or higher playtime,
+            // and keep normalized_title in sync when an opaque codename is replaced by a real title!
+            conn.execute(
+                r#"
+                UPDATE games SET
+                    title = CASE WHEN length(?2) > 0 THEN ?2 ELSE title END,
+                    normalized_title = CASE WHEN length(?3) > 0 THEN ?3 ELSE normalized_title END,
+                    external_id = COALESCE(?4, external_id),
+                    install_path = COALESCE(?5, install_path),
+                    executable_path = COALESCE(?6, executable_path),
+                    launch_uri = COALESCE(?7, launch_uri),
+                    is_installed = CASE WHEN ?8 = 1 THEN 1 ELSE is_installed END,
+                    disk_size_bytes = COALESCE(?9, disk_size_bytes),
+                    playtime_seconds = MAX(playtime_seconds, ?10),
+                    last_played_at = COALESCE(?11, last_played_at)
+                WHERE id = ?1
+                "#,
+                params![
+                    id,
+                    input.title,
+                    norm,
+                    input.external_id,
+                    input.install_path,
+                    input.executable_path,
+                    input.launch_uri,
+                    if input.is_installed { 1 } else { 0 },
+                    input.disk_size_bytes,
+                    input.playtime_seconds,
+                    input.last_played_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok((id, false));
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            r#"
+            INSERT INTO games (
+                id, title, normalized_title, source, external_id,
+                install_path, executable_path, launch_uri, is_installed,
+                disk_size_bytes, playtime_seconds, last_played_at, added_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "#,
+            params![
+                id,
+                input.title,
+                norm,
+                input.source,
+                input.external_id,
+                input.install_path,
+                input.executable_path,
+                input.launch_uri,
+                if input.is_installed { 1 } else { 0 },
+                input.disk_size_bytes,
+                input.playtime_seconds,
+                input.last_played_at,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Ensure metadata row exists
+        conn.execute(
+            "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok((id, true))
+    }
+
+    pub fn update_game(&self, input: &UpdateGameInput) -> Result<GameRecord, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+            if let Some(ref title) = input.title {
+                let norm = normalize_title(title);
+                conn.execute(
+                    "UPDATE games SET title = ?2, normalized_title = ?3 WHERE id = ?1",
+                    params![input.id, title, norm],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref p) = input.install_path {
+                conn.execute(
+                    "UPDATE games SET install_path = ?2, is_installed = 1 WHERE id = ?1",
+                    params![input.id, p],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref exe) = input.executable_path {
+                conn.execute(
+                    "UPDATE games SET executable_path = ?2 WHERE id = ?1",
+                    params![input.id, exe],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref uri) = input.launch_uri {
+                conn.execute(
+                    "UPDATE games SET launch_uri = ?2 WHERE id = ?1",
+                    params![input.id, uri],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(fav) = input.favorite {
+                conn.execute(
+                    "UPDATE games SET favorite = ?2 WHERE id = ?1",
+                    params![input.id, if fav { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(hidden) = input.hidden {
+                conn.execute(
+                    "UPDATE games SET hidden = ?2 WHERE id = ?1",
+                    params![input.id, if hidden { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref notes) = input.notes {
+                conn.execute(
+                    "UPDATE games SET notes = ?2 WHERE id = ?1",
+                    params![input.id, notes],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(pt) = input.playtime_seconds {
+                conn.execute(
+                    "UPDATE games SET playtime_seconds = ?2 WHERE id = ?1",
+                    params![input.id, pt.max(0)],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+                params![input.id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if input.cover_url.is_some()
+                || input.hero_url.is_some()
+                || input.logo_url.is_some()
+                || input.metacritic_score.is_some()
+                || input.hltb_main_hours.is_some()
+                || input.hltb_extra_hours.is_some()
+                || input.hltb_completionist_hours.is_some()
+                || input.summary.is_some()
+            {
+                let now = Utc::now().to_rfc3339();
+                conn.execute(
+                    r#"
+                    UPDATE game_metadata SET
+                        cover_url = COALESCE(?2, cover_url),
+                        hero_url = COALESCE(?3, hero_url),
+                        logo_url = COALESCE(?4, logo_url),
+                        metacritic_score = COALESCE(?5, metacritic_score),
+                        hltb_main_hours = COALESCE(?6, hltb_main_hours),
+                        hltb_extra_hours = COALESCE(?7, hltb_extra_hours),
+                        hltb_completionist_hours = COALESCE(?8, hltb_completionist_hours),
+                        summary = COALESCE(?9, summary),
+                        updated_at = ?10
+                    WHERE game_id = ?1
+                    "#,
+                    params![
+                        input.id,
+                        input.cover_url,
+                        input.hero_url,
+                        input.logo_url,
+                        input.metacritic_score,
+                        input.hltb_main_hours,
+                        input.hltb_extra_hours,
+                        input.hltb_completionist_hours,
+                        input.summary,
+                        now,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        self.get_game(&input.id)?
+            .ok_or_else(|| "Oyun bulunamadı".to_string())
+    }
+
+    pub fn upsert_metadata(&self, game_id: &str, meta: &GameMetadata) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let genres_json = serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".into());
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+            params![game_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            r#"
+            UPDATE game_metadata SET
+                steamgriddb_id = COALESCE(?2, steamgriddb_id),
+                igdb_id = COALESCE(?3, igdb_id),
+                cover_url = COALESCE(?4, cover_url),
+                cover_local_path = COALESCE(?5, cover_local_path),
+                hero_url = COALESCE(?6, hero_url),
+                hero_local_path = COALESCE(?7, hero_local_path),
+                logo_url = COALESCE(?8, logo_url),
+                logo_local_path = COALESCE(?9, logo_local_path),
+                metacritic_score = COALESCE(?10, metacritic_score),
+                metacritic_url = COALESCE(?11, metacritic_url),
+                hltb_main_hours = COALESCE(?12, hltb_main_hours),
+                hltb_extra_hours = COALESCE(?13, hltb_extra_hours),
+                hltb_completionist_hours = COALESCE(?14, hltb_completionist_hours),
+                summary = COALESCE(?15, summary),
+                genres_json = CASE WHEN ?16 != '[]' THEN ?16 ELSE genres_json END,
+                release_date = COALESCE(?17, release_date),
+                developer = COALESCE(?18, developer),
+                estimated_size_bytes = COALESCE(?19, estimated_size_bytes),
+                updated_at = ?20
+            WHERE game_id = ?1
+            "#,
+            params![
+                game_id,
+                meta.steamgriddb_id,
+                meta.igdb_id,
+                meta.cover_url,
+                meta.cover_local_path,
+                meta.hero_url,
+                meta.hero_local_path,
+                meta.logo_url,
+                meta.logo_local_path,
+                meta.metacritic_score,
+                meta.metacritic_url,
+                meta.hltb_main_hours,
+                meta.hltb_extra_hours,
+                meta.hltb_completionist_hours,
+                meta.summary,
+                genres_json,
+                meta.release_date,
+                meta.developer,
+                meta.estimated_size_bytes,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn update_disk_size(&self, game_id: &str, bytes: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            "UPDATE games SET disk_size_bytes = ?2 WHERE id = ?1",
+            params![game_id, bytes],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_game(&self, game_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+
+        // Remember this game as dismissed so automatic scans do not re-add it
+        let existing: Option<(String, Option<String>, Option<String>, String)> = conn
+            .query_row(
+                "SELECT source, external_id, install_path, normalized_title FROM games WHERE id = ?1",
+                params![game_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((source, external_id, install_path, normalized_title)) = existing {
+            let now = Utc::now().to_rfc3339();
+            let norm_path = install_path
+                .as_deref()
+                .map(|p| p.trim_end_matches(['\\', '/']).to_lowercase());
+            conn.execute(
+                "INSERT INTO dismissed_games (id, source, external_id, install_path, normalized_title, dismissed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), source, external_id, norm_path, normalized_title, now],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(ref p) = install_path {
+                let clean = p.trim_end_matches(['\\', '/']).to_lowercase();
+                let _ = conn.execute(
+                    "UPDATE scan_candidates SET status = 'ignored' WHERE lower(rtrim(folder_path, '\\/')) = ?1",
+                    params![clean],
+                );
+            }
+        }
+
+        conn.execute("DELETE FROM games WHERE id = ?1", params![game_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_game_dismissed(&self, input: &NewGameInput) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let norm_title = normalize_title(&input.title);
+        let norm_path = input
+            .install_path
+            .as_deref()
+            .map(|p| p.trim_end_matches(['\\', '/']).to_lowercase());
+
+        let count: i64 = conn
+            .query_row(
+                r#"
+                SELECT COUNT(1) FROM dismissed_games
+                WHERE (external_id IS NOT NULL AND source = ?1 AND external_id = ?2)
+                   OR (install_path IS NOT NULL AND ?3 IS NOT NULL AND install_path = ?3)
+                   OR (source = ?1 AND normalized_title = ?4)
+                "#,
+                params![input.source, input.external_id, norm_path, norm_title],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(count > 0)
+    }
+
+    pub fn clear_dismissed_games(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let removed = conn
+            .execute("DELETE FROM dismissed_games", [])
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "UPDATE scan_candidates SET status = 'pending' WHERE status = 'ignored'",
+            [],
+        );
+        Ok(removed)
+    }
+
+    pub fn count_dismissed_games(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(1) FROM dismissed_games", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Removes stale uninstalled cloud entries for a given source (such as old raw hex-ID Epic
+    /// records, DLCs, or duplicates) that were not part of the latest clean catalog sync.
+    pub fn purge_uninstalled_source_except(
+        &self,
+        source: &str,
+        keep_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM games WHERE source = ?1 AND is_installed = 0")
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = stmt
+            .query_map(params![source], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut deleted = 0usize;
+        for id in ids {
+            if !keep_ids.contains(&id) {
+                conn.execute("DELETE FROM games WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub fn record_play_session(
+        &self,
+        game_id: &str,
+        started_at: &str,
+        ended_at: &str,
+        duration_seconds: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO play_sessions (id, game_id, started_at, ended_at, duration_seconds) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, game_id, started_at, ended_at, duration_seconds.max(0)],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE games SET playtime_seconds = playtime_seconds + ?2, last_played_at = ?3 WHERE id = ?1",
+            params![game_id, duration_seconds.max(0), ended_at],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn list_play_sessions(&self, game_id: &str) -> Result<Vec<PlaySession>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, game_id, started_at, ended_at, duration_seconds FROM play_sessions WHERE game_id = ?1 ORDER BY started_at DESC LIMIT 25")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![game_id], |r| {
+                Ok(PlaySession {
+                    id: r.get(0)?,
+                    game_id: r.get(1)?,
+                    started_at: r.get(2)?,
+                    ended_at: r.get(3)?,
+                    duration_seconds: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn upsert_scan_candidate(&self, cand: &ScanCandidate) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let signals_json = serde_json::to_string(&cand.signals).unwrap_or_else(|_| "[]".into());
+        // Preserve already approved/ignored status
+        conn.execute(
+            r#"
+            INSERT INTO scan_candidates (
+                id, detected_title, folder_path, executable_path, engine_hint,
+                signals_json, confidence_score, disk_size_bytes, status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending')
+            ON CONFLICT(folder_path) DO UPDATE SET
+                detected_title = excluded.detected_title,
+                executable_path = excluded.executable_path,
+                engine_hint = excluded.engine_hint,
+                signals_json = excluded.signals_json,
+                confidence_score = excluded.confidence_score,
+                disk_size_bytes = excluded.disk_size_bytes
+            "#,
+            params![
+                cand.id,
+                cand.detected_title,
+                cand.folder_path,
+                cand.executable_path,
+                cand.engine_hint,
+                signals_json,
+                cand.confidence_score,
+                cand.disk_size_bytes,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_scan_candidates(&self, status_filter: Option<&str>) -> Result<Vec<ScanCandidate>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let (sql, filter) = match status_filter {
+            Some(s) => (
+                "SELECT id, detected_title, folder_path, executable_path, engine_hint, signals_json, confidence_score, disk_size_bytes, status FROM scan_candidates WHERE status = ?1 ORDER BY confidence_score DESC, detected_title ASC",
+                Some(s.to_string()),
+            ),
+            None => (
+                "SELECT id, detected_title, folder_path, executable_path, engine_hint, signals_json, confidence_score, disk_size_bytes, status FROM scan_candidates ORDER BY confidence_score DESC, detected_title ASC",
+                None,
+            ),
+        };
+
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mapper = |r: &Row| -> rusqlite::Result<ScanCandidate> {
+            let sjson: String = r.get(5)?;
+            let signals: Vec<String> = serde_json::from_str(&sjson).unwrap_or_default();
+            Ok(ScanCandidate {
+                id: r.get(0)?,
+                detected_title: r.get(1)?,
+                folder_path: r.get(2)?,
+                executable_path: r.get(3)?,
+                engine_hint: r.get(4)?,
+                signals,
+                confidence_score: r.get(6)?,
+                disk_size_bytes: r.get(7)?,
+                status: r.get(8)?,
+            })
+        };
+
+        let rows = if let Some(st) = filter {
+            stmt.query_map(params![st], mapper)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        } else {
+            stmt.query_map([], mapper)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        Ok(rows)
+    }
+
+    pub fn set_candidate_status(&self, candidate_id: &str, status: &str) -> Result<Option<ScanCandidate>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            "UPDATE scan_candidates SET status = ?2 WHERE id = ?1",
+            params![candidate_id, status],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, detected_title, folder_path, executable_path, engine_hint, signals_json, confidence_score, disk_size_bytes, status FROM scan_candidates WHERE id = ?1",
+            params![candidate_id],
+            |r| {
+                let sjson: String = r.get(5)?;
+                let signals: Vec<String> = serde_json::from_str(&sjson).unwrap_or_default();
+                Ok(ScanCandidate {
+                    id: r.get(0)?,
+                    detected_title: r.get(1)?,
+                    folder_path: r.get(2)?,
+                    executable_path: r.get(3)?,
+                    engine_hint: r.get(4)?,
+                    signals,
+                    confidence_score: r.get(6)?,
+                    disk_size_bytes: r.get(7)?,
+                    status: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn known_install_paths(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT install_path FROM games WHERE install_path IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    /// Removes legacy generic 'custom' games or pending candidates whose path equals
+    /// or is a child of a dedicated platform game's install path (e.g. old 'Content' or 'Live').
+    pub fn cleanup_misnamed_custom_under_path(&self, install_path: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let clean = install_path.trim_end_matches(['\\', '/']).to_lowercase();
+        let prefix = format!("{clean}\\%");
+
+        conn.execute(
+            "DELETE FROM games WHERE source = 'custom' AND (lower(install_path) = ?1 OR lower(install_path) LIKE ?2)",
+            params![clean, prefix],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "DELETE FROM scan_candidates WHERE lower(folder_path) = ?1 OR lower(folder_path) LIKE ?2",
+            params![clean, prefix],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn upsert_account(&self, account: &ConnectedAccount) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            r#"
+            INSERT INTO accounts (provider, account_id, display_name, avatar_url, connected_at, last_synced_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(provider) DO UPDATE SET
+                account_id = excluded.account_id,
+                display_name = excluded.display_name,
+                avatar_url = COALESCE(excluded.avatar_url, accounts.avatar_url),
+                last_synced_at = excluded.last_synced_at
+            "#,
+            params![
+                account.provider,
+                account.account_id,
+                account.display_name,
+                account.avatar_url,
+                account.connected_at,
+                account.last_synced_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<ConnectedAccount>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT provider, account_id, display_name, avatar_url, connected_at, last_synced_at FROM accounts ORDER BY provider ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ConnectedAccount {
+                    provider: r.get(0)?,
+                    account_id: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_url: r.get(3)?,
+                    connected_at: r.get(4)?,
+                    last_synced_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn remove_account(&self, provider: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute("DELETE FROM accounts WHERE provider = ?1", params![provider])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_upsert_and_merge_game() {
+        let db = Database::init_in_memory().unwrap();
+        let (id1, inserted) = db
+            .upsert_game(&NewGameInput {
+                title: "The Witcher 3: Wild Hunt".into(),
+                source: "steam".into(),
+                external_id: Some("292030".into()),
+                install_path: Some(r"C:\Games\Witcher3".into()),
+                executable_path: None,
+                launch_uri: Some("steam://rungameid/292030".into()),
+                is_installed: true,
+                disk_size_bytes: Some(50_000_000_000),
+                playtime_seconds: 1200,
+                last_played_at: None,
+            })
+            .unwrap();
+        assert!(inserted);
+
+        let (id2, inserted2) = db
+            .upsert_game(&NewGameInput {
+                title: "The Witcher 3: Wild Hunt".into(),
+                source: "steam".into(),
+                external_id: Some("292030".into()),
+                install_path: None,
+                executable_path: None,
+                launch_uri: None,
+                is_installed: false,
+                disk_size_bytes: None,
+                playtime_seconds: 7200,
+                last_played_at: None,
+            })
+            .unwrap();
+        assert!(!inserted2);
+        assert_eq!(id1, id2);
+
+        let game = db.get_game(&id1).unwrap().unwrap();
+        assert!(game.is_installed);
+        assert_eq!(game.playtime_seconds, 7200);
+        assert_eq!(game.disk_size_bytes, Some(50_000_000_000));
+    }
+}

@@ -1,0 +1,587 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  KeyRound,
+  Lock,
+  LogIn,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Unlink,
+} from "lucide-react";
+import { useState } from "react";
+import { formatRelativeDate } from "../lib/format";
+import { api } from "../lib/tauri";
+import { useLauncherStore } from "../stores/useLauncherStore";
+
+export function SettingsView() {
+  const {
+    accounts,
+    secretStatus,
+    dismissedCount,
+    isScanning,
+    refreshAccounts,
+    refreshGames,
+    enrichAllMissing,
+    restoreDismissedGames,
+    showToast,
+  } = useLauncherStore();
+
+  const [sgdbKey, setSgdbKey] = useState("");
+  const [igdbId, setIgdbId] = useState("");
+  const [igdbSecret, setIgdbSecret] = useState("");
+
+  const [showSteamAdvanced, setShowSteamAdvanced] = useState(false);
+  const [steamApiKey, setSteamApiKey] = useState("");
+  const [busyProvider, setBusyProvider] = useState<string | null>(null);
+
+  const steamAccount = accounts.find((a) => a.provider === "steam");
+  const epicAccount = accounts.find((a) => a.provider === "epic");
+  const gogAccount = accounts.find((a) => a.provider === "gog");
+
+  async function handleSteamOAuthLogin() {
+    setBusyProvider("steam");
+    try {
+      const res = await api.loginSteamOpenId();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Steam OpenID ile bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni). Eksik veriler arka planda çekiliyor...`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleSteamResync() {
+    setBusyProvider("steam");
+    try {
+      const res = await api.connectSyncSteam(
+        steamApiKey.trim() || undefined,
+        steamAccount?.accountId
+      );
+      setSteamApiKey("");
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Steam senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleEpicOAuthLogin() {
+    setBusyProvider("epic");
+    try {
+      const res = await api.loginEpicOAuth();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Epic Games OAuth2 ile bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleEpicResync() {
+    setBusyProvider("epic");
+    try {
+      const res = await api.connectSyncEpic();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Epic Games senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleGogOAuthLogin() {
+    setBusyProvider("gog");
+    try {
+      const res = await api.loginGogOAuth();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `GOG OAuth2 ile bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleGogResync() {
+    setBusyProvider("gog");
+    try {
+      const res = await api.connectSyncGog();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `GOG senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleDisconnect(provider: string) {
+    try {
+      await api.disconnectAccount(provider);
+      await refreshAccounts();
+      showToast("info", `${provider.toUpperCase()} bağlantısı ve şifreli jetonlar silindi.`);
+    } catch (err) {
+      showToast("error", String(err));
+    }
+  }
+
+  async function handleSaveApiKeys(e: React.FormEvent) {
+    e.preventDefault();
+    const hasNewSgdb = sgdbKey.trim().length > 0;
+    try {
+      await api.saveApiKeys({
+        steamgriddbApiKey: sgdbKey.trim() || undefined,
+        igdbClientId: igdbId.trim() || undefined,
+        igdbClientSecret: igdbSecret.trim() || undefined,
+      });
+      setSgdbKey("");
+      setIgdbId("");
+      setIgdbSecret("");
+      await refreshAccounts();
+      showToast(
+        "success",
+        "Anahtarlar Windows Credential Manager'a şifreli kaydedildi. Kapak, Splash Art, HLTB ve Metacritic verileri otomatik güncelleniyor..."
+      );
+      enrichAllMissing(hasNewSgdb);
+    } catch (err) {
+      showToast("error", String(err));
+    }
+  }
+
+  return (
+    <div className="h-full overflow-y-auto bg-[#0f1419] p-6 max-w-5xl space-y-6 animate-view-in">
+      <div>
+        <h1 className="text-lg font-bold text-[#e6edf5]">
+          Güvenli Hesap Entegrasyonları & Ayarlar
+        </h1>
+        <p className="text-xs text-[#8ea3b8] mt-1">
+          Playnite ve Heroic gibi resmi <strong className="text-[#e6edf5]">OpenID 2.0 / OAuth2</strong>{" "}
+          giriş pencereleriyle bağlan; bilgisayarında yüklü olmayan tüm oyunların da kütüphanene
+          eklensin.
+        </p>
+      </div>
+
+      {/* Hardened Security Architecture Banner */}
+      <div className="bg-[#12201b] border border-[#234a3c] rounded-lg p-4 space-y-1.5">
+        <div className="flex items-center gap-2 text-xs font-bold text-[#86efac]">
+          <ShieldCheck className="w-4 h-4 text-[#4ade80]" />
+          Sıfır Şifre & İzole OAuth Güvenlik Mimarisi
+        </div>
+        <ul className="text-[11.5px] text-[#b4dec8] space-y-1 pl-6 list-disc leading-relaxed">
+          <li>
+            Girişler doğrudan resmi <code className="text-[#e6edf5]">steamcommunity.com</code>,{" "}
+            <code className="text-[#e6edf5]">epicgames.com</code> ve{" "}
+            <code className="text-[#e6edf5]">auth.gog.com</code> sayfalarında, Tauri IPC erişimi
+            olmayan <strong className="text-[#e6edf5]">gizli (incognito)</strong> pencerede
+            yapılır.
+          </li>
+          <li>
+            Şifren, Steam Guard veya 2FA kodların GameLauncher tarafından{" "}
+            <strong className="text-[#e6edf5]">hiçbir zaman görülmez</strong>; giriş bittiğinde
+            çerezler otomatik silinir.
+          </li>
+          <li>
+            Yalnızca tek kullanımlık OAuth erişim jetonları ve API anahtarları{" "}
+            <code className="text-[#86efac]">Windows Credential Manager (DPAPI)</code> kasasında
+            şifrelenir; harici aracı sunucu yoktur.
+          </li>
+        </ul>
+      </div>
+
+      {/* 1-Click Official Account Integrations Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        {/* STEAM (OpenID 2.0) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#4da8e8] text-base">Steam</h2>
+              {steamAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {steamAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3 flex items-center gap-3">
+                {steamAccount.avatarUrl && (
+                  <img
+                    src={steamAccount.avatarUrl}
+                    alt={steamAccount.displayName}
+                    className="w-9 h-9 rounded-full"
+                  />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[#e6edf5] truncate">
+                    {steamAccount.displayName}
+                  </div>
+                  <div className="text-[10.5px] text-[#5f7489]">
+                    Son senkron: {formatRelativeDate(steamAccount.lastSyncedAt)}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">Steam OpenID 2.0</strong> ile tek tıkla
+                giriş yap. Şifre veya API anahtarı girmeden kütüphanen senkronize edilir.
+              </p>
+            )}
+
+            {/* Optional advanced Steam API key */}
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowSteamAdvanced((v) => !v)}
+                className="text-[11px] text-[#5f7489] hover:text-[#8ea3b8] flex items-center gap-1 cursor-pointer"
+              >
+                {showSteamAdvanced ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+                İsteğe bağlı: Web API anahtarı {secretStatus?.steamApiKey ? "(Kayıtlı)" : ""}
+              </button>
+              {showSteamAdvanced && (
+                <div className="mt-2 space-y-1.5">
+                  <input
+                    type="password"
+                    value={steamApiKey}
+                    onChange={(e) => setSteamApiKey(e.target.value)}
+                    placeholder="İsteğe bağlı Steam Web API Key"
+                    className="w-full bg-[#0c1015] border border-[#202b38] rounded-md px-2.5 py-1.5 text-xs text-[#e6edf5] placeholder-[#5f7489] focus:outline-none focus:border-[#3898db]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => openUrl("https://steamcommunity.com/dev/apikey")}
+                    className="text-[10.5px] text-[#3898db] hover:text-[#4da8e8] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    steamcommunity.com/dev/apikey <ExternalLink className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {steamAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "steam"}
+                  onClick={handleSteamResync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "steam" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("steam")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "steam"}
+                onClick={handleSteamOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "steam" ? "Steam Girişi Bekleniyor..." : "Steam ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* EPIC GAMES (OAuth2) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#e6edf5] text-base">Epic Games</h2>
+              {epicAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {epicAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{epicAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(epicAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">Epic Games OAuth2</strong> penceresinden
+                doğrudan giriş yap; kod kopyalamaya gerek kalmadan tüm Epic kütüphanen otomatik
+                senkronize edilir.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {epicAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "epic"}
+                  onClick={handleEpicResync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "epic" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("epic")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "epic"}
+                onClick={handleEpicOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#202b38] hover:bg-[#2a3849] border border-[#324357] text-[#e6edf5] flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "epic" ? "Epic Girişi Bekleniyor..." : "Epic ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* GOG (OAuth2) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#d8a6ff] text-base">GOG</h2>
+              {gogAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {gogAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{gogAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(gogAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">GOG OAuth2</strong> penceresinde oturum aç;
+                GOG Galaxy&apos;deki tüm DRM-free oyunların otomatik olarak kütüphanene çekilir.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {gogAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "gog"}
+                  onClick={handleGogResync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "gog" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("gog")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "gog"}
+                onClick={handleGogOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#3f1c59] hover:bg-[#4f2470] border border-[#8e44c9]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "gog" ? "GOG Girişi Bekleniyor..." : "GOG ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* SteamGridDB & IGDB Metadata Keys */}
+      <form
+        onSubmit={handleSaveApiKeys}
+        className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 space-y-4"
+      >
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#3898db]" />
+            <h2 className="text-sm font-bold text-[#e6edf5]">
+              SteamGridDB (Cover & Splash Art) ve IGDB Anahtarları
+            </h2>
+          </div>
+          <span className="text-[11px] text-[#5f7489] flex items-center gap-1">
+            <Lock className="w-3 h-3 text-[#4ade80]" />
+            Windows DPAPI Şifreli
+          </span>
+        </div>
+        <p className="text-xs text-[#8ea3b8]">
+          HowLongToBeat (%100 saatler) ve Metacritic puanları her açılışta{" "}
+          <strong className="text-[#e6edf5]">otomatik</strong> çekilir. SteamGridDB anahtarını
+          kaydettiğin anda tüm oyunların (Riot, Xbox, Epic, Harici dahil) yüksek çözünürlüklü{" "}
+          <strong className="text-[#e6edf5]">Cover Art, Splash Art ve Logo</strong> görselleri de
+          otomatik indirilir.
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs text-[#8ea3b8] mb-1">
+              SteamGridDB API Key{" "}
+              {secretStatus?.steamgriddbApiKey && (
+                <span className="text-[#84e652] font-semibold">(Kayıtlı)</span>
+              )}
+            </label>
+            <input
+              type="password"
+              value={sgdbKey}
+              onChange={(e) => setSgdbKey(e.target.value)}
+              placeholder={
+                secretStatus?.steamgriddbApiKey
+                  ? "•••••••• (Değiştirmek için yapıştır)"
+                  : "SteamGridDB API anahtarını yapıştır..."
+              }
+              className="w-full bg-[#0c1015] border border-[#202b38] rounded-md px-3 py-2 text-xs text-[#e6edf5] placeholder-[#5f7489] focus:outline-none focus:border-[#3898db]"
+            />
+            <button
+              type="button"
+              onClick={() => openUrl("https://www.steamgriddb.com/profile/preferences/api")}
+              className="text-[11px] text-[#3898db] hover:text-[#4da8e8] hover:underline mt-1 inline-flex items-center gap-1 cursor-pointer"
+            >
+              SteamGridDB Anahtarı Al <ExternalLink className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div>
+            <label className="block text-xs text-[#8ea3b8] mb-1">
+              IGDB / Twitch Client ID (İsteğe Bağlı){" "}
+              {secretStatus?.igdbClientId && <span className="text-[#84e652]">(Kayıtlı)</span>}
+            </label>
+            <input
+              type="password"
+              value={igdbId}
+              onChange={(e) => setIgdbId(e.target.value)}
+              placeholder="Twitch Client ID"
+              className="w-full bg-[#0c1015] border border-[#202b38] rounded-md px-3 py-2 text-xs text-[#e6edf5] placeholder-[#5f7489] focus:outline-none focus:border-[#3898db]"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-[#8ea3b8] mb-1">
+              IGDB / Twitch Client Secret (İsteğe Bağlı){" "}
+              {secretStatus?.igdbClientSecret && <span className="text-[#84e652]">(Kayıtlı)</span>}
+            </label>
+            <input
+              type="password"
+              value={igdbSecret}
+              onChange={(e) => setIgdbSecret(e.target.value)}
+              placeholder="Twitch Client Secret"
+              className="w-full bg-[#0c1015] border border-[#202b38] rounded-md px-3 py-2 text-xs text-[#e6edf5] placeholder-[#5f7489] focus:outline-none focus:border-[#3898db]"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="px-5 py-2 rounded-md text-xs font-semibold steam-play-btn text-white flex items-center gap-1.5 active:scale-[0.98] cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Kaydet ve Görselleri Otomatik Çek
+          </button>
+        </div>
+      </form>
+
+      {/* Dismissed / Permanently Removed Games Card */}
+      <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1 max-w-2xl">
+          <div className="flex items-center gap-2">
+            <Trash2 className="w-4 h-4 text-[#8ea3b8]" />
+            <h2 className="text-sm font-bold text-[#e6edf5]">Kaldırılan Oyunlar</h2>
+            <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-semibold text-[#8ea3b8]">
+              {dismissedCount} oyun gizli
+            </span>
+          </div>
+          <p className="text-xs text-[#8ea3b8] leading-relaxed">
+            Kütüphaneden veya yan listeden kaldırdığın oyunlar kalıcı olarak gizlenir ve sonraki
+            otomatik taramalarda tekrar eklenmez. İstediğin zaman tümünü geri getirebilirsin.
+          </p>
+        </div>
+
+        {dismissedCount > 0 && (
+          <button
+            type="button"
+            disabled={isScanning}
+            onClick={() => restoreDismissedGames()}
+            className="px-4 py-2 rounded-md text-xs font-semibold bg-[#131920] hover:bg-[#1e2a36] text-[#e6edf5] border border-[#2a3b4e] hover:border-[#3898db]/60 flex items-center gap-2 transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <RotateCcw className={`w-3.5 h-3.5 text-[#3898db] ${isScanning ? "animate-spin" : ""}`} />
+            Kaldırılan Oyunları Geri Getir
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

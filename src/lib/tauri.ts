@@ -1,0 +1,101 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  ConnectedAccount,
+  GameRecord,
+  PlaySession,
+  RunningGameStatus,
+  ScanCandidate,
+  ScanSummary,
+  SecretStatus,
+  SyncSummary,
+  UpdateGameInput,
+} from "../types/game";
+
+export const api = {
+  listGames: (includeHidden = false) =>
+    invoke<GameRecord[]>("list_games", { includeHidden }),
+
+  getGame: (gameId: string) =>
+    invoke<GameRecord | null>("get_game", { gameId }),
+
+  addCustomGame: (title: string, executablePath: string, installPath?: string) =>
+    invoke<GameRecord>("add_custom_game", { title, executablePath, installPath }),
+
+  updateGame: (input: UpdateGameInput) =>
+    invoke<GameRecord>("update_game", { input }),
+
+  deleteGame: (gameId: string) =>
+    invoke<void>("delete_game", { gameId }),
+
+  clearDismissedGames: () => invoke<number>("clear_dismissed_games"),
+
+  countDismissedGames: () => invoke<number>("count_dismissed_games"),
+
+  listDrives: () => invoke<string[]>("list_drives"),
+
+  scanLocalGames: (includeThirdParty: boolean, selectedDrives?: string[]) =>
+    invoke<ScanSummary>("scan_local_games", { includeThirdParty, selectedDrives }),
+
+  listScanCandidates: (statusFilter?: string) =>
+    invoke<ScanCandidate[]>("list_scan_candidates", { statusFilter }),
+
+  approveScanCandidate: (candidateId: string, customTitle?: string) =>
+    invoke<GameRecord>("approve_scan_candidate", { candidateId, customTitle }),
+
+  ignoreScanCandidate: (candidateId: string) =>
+    invoke<void>("ignore_scan_candidate", { candidateId }),
+
+  launchGame: (gameId: string) =>
+    invoke<RunningGameStatus>("launch_game", { gameId }),
+
+  stopTrackingGame: () => invoke<void>("stop_tracking_game"),
+
+  getRunningGame: () => invoke<RunningGameStatus | null>("get_running_game"),
+
+  listPlaySessions: (gameId: string) =>
+    invoke<PlaySession[]>("list_play_sessions", { gameId }),
+
+  openGameFolder: (gameId: string) =>
+    invoke<void>("open_game_folder", { gameId }),
+
+  recalculateDiskSize: (gameId: string) =>
+    invoke<number>("recalculate_disk_size", { gameId }),
+
+  enrichGameMetadata: (gameId: string) =>
+    invoke<GameRecord>("enrich_game_metadata", { gameId }),
+
+  enrichMissingMetadata: (limit = 50, forceArtwork = false) =>
+    invoke<number>("enrich_missing_metadata", { limit, forceArtwork }),
+
+  getSecretStatus: () => invoke<SecretStatus>("get_secret_status"),
+
+  saveApiKeys: (params: {
+    steamgriddbApiKey?: string;
+    igdbClientId?: string;
+    igdbClientSecret?: string;
+  }) => invoke<void>("save_api_keys", params),
+
+  listAccounts: () => invoke<ConnectedAccount[]>("list_accounts"),
+
+  disconnectAccount: (provider: string) =>
+    invoke<void>("disconnect_account", { provider }),
+
+  loginSteamOpenId: () => invoke<SyncSummary>("login_steam_openid"),
+
+  connectSyncSteam: (apiKey?: string, steamId?: string) =>
+    invoke<SyncSummary>("connect_sync_steam", { apiKey, steamId }),
+
+  loginEpicOAuth: () => invoke<SyncSummary>("login_epic_oauth"),
+
+  getEpicAuthUrl: () => invoke<string>("get_epic_auth_url"),
+
+  connectSyncEpic: (authorizationCode?: string) =>
+    invoke<SyncSummary>("connect_sync_epic", { authorizationCode }),
+
+  loginGogOAuth: () => invoke<SyncSummary>("login_gog_oauth"),
+
+  getGogAuthUrl: () => invoke<string>("get_gog_auth_url"),
+
+  connectSyncGog: (codeOrUrl?: string) =>
+    invoke<SyncSummary>("connect_sync_gog", { codeOrUrl }),
+};

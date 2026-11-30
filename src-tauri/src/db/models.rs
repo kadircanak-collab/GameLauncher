@@ -1,0 +1,175 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GameMetadata {
+    pub steamgriddb_id: Option<i64>,
+    pub igdb_id: Option<i64>,
+    pub cover_url: Option<String>,
+    pub cover_local_path: Option<String>,
+    pub hero_url: Option<String>,
+    pub hero_local_path: Option<String>,
+    pub logo_url: Option<String>,
+    pub logo_local_path: Option<String>,
+    pub metacritic_score: Option<i32>,
+    pub metacritic_url: Option<String>,
+    pub hltb_main_hours: Option<f64>,
+    pub hltb_extra_hours: Option<f64>,
+    pub hltb_completionist_hours: Option<f64>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
+    pub release_date: Option<String>,
+    pub developer: Option<String>,
+    pub estimated_size_bytes: Option<i64>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameRecord {
+    pub id: String,
+    pub title: String,
+    pub normalized_title: String,
+    pub source: String,
+    pub external_id: Option<String>,
+    pub install_path: Option<String>,
+    pub executable_path: Option<String>,
+    pub launch_uri: Option<String>,
+    pub is_installed: bool,
+    pub disk_size_bytes: Option<i64>,
+    pub playtime_seconds: i64,
+    pub last_played_at: Option<String>,
+    pub added_at: String,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub notes: Option<String>,
+    pub metadata: GameMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewGameInput {
+    pub title: String,
+    pub source: String,
+    pub external_id: Option<String>,
+    pub install_path: Option<String>,
+    pub executable_path: Option<String>,
+    pub launch_uri: Option<String>,
+    pub is_installed: bool,
+    pub disk_size_bytes: Option<i64>,
+    pub playtime_seconds: i64,
+    pub last_played_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateGameInput {
+    pub id: String,
+    pub title: Option<String>,
+    pub install_path: Option<String>,
+    pub executable_path: Option<String>,
+    pub launch_uri: Option<String>,
+    pub favorite: Option<bool>,
+    pub hidden: Option<bool>,
+    pub notes: Option<String>,
+    pub playtime_seconds: Option<i64>,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub metacritic_score: Option<i32>,
+    pub hltb_main_hours: Option<f64>,
+    pub hltb_extra_hours: Option<f64>,
+    pub hltb_completionist_hours: Option<f64>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCandidate {
+    pub id: String,
+    pub detected_title: String,
+    pub folder_path: String,
+    pub executable_path: String,
+    pub engine_hint: String,
+    pub signals: Vec<String>,
+    pub confidence_score: i32,
+    pub disk_size_bytes: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedAccount {
+    pub provider: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub connected_at: String,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaySession {
+    pub id: String,
+    pub game_id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSummary {
+    pub steam_found: usize,
+    pub epic_found: usize,
+    pub gog_found: usize,
+    pub xbox_found: usize,
+    pub riot_found: usize,
+    pub third_party_candidates: usize,
+    pub total_games: usize,
+    pub drives_scanned: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSummary {
+    pub provider: String,
+    pub games_fetched: usize,
+    pub games_added: usize,
+    pub games_updated: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretStatus {
+    pub steam_api_key: bool,
+    pub steam_id: Option<String>,
+    pub steamgriddb_api_key: bool,
+    pub igdb_client_id: bool,
+    pub igdb_client_secret: bool,
+    pub epic_connected: bool,
+    pub gog_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningGameStatus {
+    pub game_id: String,
+    pub title: String,
+    pub started_at: String,
+    pub elapsed_seconds: i64,
+}
+
+pub fn normalize_title(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let cleaned: String = lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "tm" | "edition" | "game" | "goty"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}

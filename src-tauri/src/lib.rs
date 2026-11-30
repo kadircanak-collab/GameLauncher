@@ -1,0 +1,541 @@
+pub mod db;
+pub mod integrations;
+pub mod metadata;
+pub mod runtime;
+pub mod scanners;
+
+use crate::db::models::{
+    ConnectedAccount, GameRecord, NewGameInput, PlaySession, RunningGameStatus, ScanCandidate,
+    ScanSummary, SecretStatus, SyncSummary, UpdateGameInput,
+};
+use crate::db::Database;
+use crate::integrations::secrets::{
+    delete_secret, has_secret, set_secret, KEY_EPIC_ACCESS_TOKEN, KEY_EPIC_REFRESH_TOKEN,
+    KEY_GOG_ACCESS_TOKEN, KEY_GOG_REFRESH_TOKEN, KEY_IGDB_CLIENT_ID, KEY_IGDB_CLIENT_SECRET,
+    KEY_STEAMGRIDDB_API, KEY_STEAM_API,
+};
+use crate::runtime::disk_size::compute_dir_size_bytes;
+use crate::runtime::launcher::{launch_game_process, open_folder_in_explorer};
+use crate::runtime::tracker::PlaytimeTracker;
+use std::path::Path;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub tracker: Arc<PlaytimeTracker>,
+}
+
+#[tauri::command]
+fn list_games(state: State<'_, AppState>, include_hidden: Option<bool>) -> Result<Vec<GameRecord>, String> {
+    state.db.list_games(include_hidden.unwrap_or(false))
+}
+
+#[tauri::command]
+fn get_game(state: State<'_, AppState>, game_id: String) -> Result<Option<GameRecord>, String> {
+    state.db.get_game(&game_id)
+}
+
+#[tauri::command]
+fn add_custom_game(
+    state: State<'_, AppState>,
+    title: String,
+    executable_path: String,
+    install_path: Option<String>,
+) -> Result<GameRecord, String> {
+    let exe = Path::new(&executable_path);
+    let folder = install_path.unwrap_or_else(|| {
+        exe.parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    });
+    let size = if !folder.is_empty() {
+        Some(compute_dir_size_bytes(Path::new(&folder)) as i64)
+    } else {
+        None
+    };
+
+    let (id, _) = state.db.upsert_game(&NewGameInput {
+        title,
+        source: "custom".into(),
+        external_id: None,
+        install_path: if folder.is_empty() { None } else { Some(folder) },
+        executable_path: Some(executable_path),
+        launch_uri: None,
+        is_installed: true,
+        disk_size_bytes: size,
+        playtime_seconds: 0,
+        last_played_at: None,
+    })?;
+
+    state
+        .db
+        .get_game(&id)?
+        .ok_or_else(|| "Eklenen oyun okunamadı".to_string())
+}
+
+#[tauri::command]
+fn update_game(state: State<'_, AppState>, input: UpdateGameInput) -> Result<GameRecord, String> {
+    state.db.update_game(&input)
+}
+
+#[tauri::command]
+fn delete_game(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    state.db.delete_game(&game_id)
+}
+
+#[tauri::command]
+fn clear_dismissed_games(state: State<'_, AppState>) -> Result<usize, String> {
+    state.db.clear_dismissed_games()
+}
+
+#[tauri::command]
+fn count_dismissed_games(state: State<'_, AppState>) -> Result<usize, String> {
+    state.db.count_dismissed_games()
+}
+
+#[tauri::command]
+fn list_drives() -> Vec<String> {
+    scanners::generic::list_available_drives()
+}
+
+#[tauri::command]
+async fn scan_local_games(
+    state: State<'_, AppState>,
+    include_third_party: bool,
+    selected_drives: Option<Vec<String>>,
+) -> Result<ScanSummary, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        scanners::run_full_local_scan(&db, include_third_party, selected_drives)
+    })
+    .await
+    .map_err(|e| format!("Tarama görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+fn list_scan_candidates(
+    state: State<'_, AppState>,
+    status_filter: Option<String>,
+) -> Result<Vec<ScanCandidate>, String> {
+    state.db.list_scan_candidates(status_filter.as_deref())
+}
+
+#[tauri::command]
+fn approve_scan_candidate(
+    state: State<'_, AppState>,
+    candidate_id: String,
+    custom_title: Option<String>,
+) -> Result<GameRecord, String> {
+    let cand = state
+        .db
+        .set_candidate_status(&candidate_id, "approved")?
+        .ok_or_else(|| "Tarama adayı bulunamadı".to_string())?;
+
+    let title = custom_title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(cand.detected_title);
+
+    let (id, _) = state.db.upsert_game(&NewGameInput {
+        title,
+        source: "custom".into(),
+        external_id: None,
+        install_path: Some(cand.folder_path),
+        executable_path: Some(cand.executable_path),
+        launch_uri: None,
+        is_installed: true,
+        disk_size_bytes: if cand.disk_size_bytes > 0 {
+            Some(cand.disk_size_bytes)
+        } else {
+            None
+        },
+        playtime_seconds: 0,
+        last_played_at: None,
+    })?;
+
+    state
+        .db
+        .get_game(&id)?
+        .ok_or_else(|| "Onaylanan oyun okunamadı".to_string())
+}
+
+#[tauri::command]
+fn ignore_scan_candidate(state: State<'_, AppState>, candidate_id: String) -> Result<(), String> {
+    state.db.set_candidate_status(&candidate_id, "ignored")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn launch_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<RunningGameStatus, String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+
+    let pid = launch_game_process(&game)?;
+
+    state.tracker.start_tracking(
+        app,
+        Arc::clone(&state.db),
+        game.id.clone(),
+        game.title.clone(),
+        pid,
+        game.executable_path.clone(),
+        game.install_path.clone(),
+    );
+
+    state
+        .tracker
+        .current_status()
+        .ok_or_else(|| "Oyun oturumu başlatılamadı".to_string())
+}
+
+#[tauri::command]
+fn stop_tracking_game(state: State<'_, AppState>) -> Result<(), String> {
+    state.tracker.stop_tracking(&state.db)
+}
+
+#[tauri::command]
+fn get_running_game(state: State<'_, AppState>) -> Option<RunningGameStatus> {
+    state.tracker.current_status()
+}
+
+#[tauri::command]
+fn list_play_sessions(state: State<'_, AppState>, game_id: String) -> Result<Vec<PlaySession>, String> {
+    state.db.list_play_sessions(&game_id)
+}
+
+#[tauri::command]
+fn open_game_folder(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+    let path = game
+        .install_path
+        .ok_or_else(|| "Bu oyun için kurulum klasörü kayıtlı değil".to_string())?;
+    open_folder_in_explorer(&path)
+}
+
+#[tauri::command]
+async fn recalculate_disk_size(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<i64, String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+    let path = game
+        .install_path
+        .ok_or_else(|| "Kurulum klasörü yok".to_string())?;
+
+    let bytes = tokio::task::spawn_blocking(move || compute_dir_size_bytes(Path::new(&path)) as i64)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state.db.update_disk_size(&game_id, bytes)?;
+    Ok(bytes)
+}
+
+#[tauri::command]
+async fn enrich_game_metadata(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<GameRecord, String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+    let updated = metadata::enrich_game(&state.db, &game).await?;
+    let _ = app.emit("game-metadata-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn enrich_missing_metadata(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    force_artwork: Option<bool>,
+) -> Result<usize, String> {
+    let games = state.db.list_games(false)?;
+    let max_count = limit.unwrap_or(50);
+    let force_art = force_artwork.unwrap_or(false);
+    let has_sgdb = has_secret(KEY_STEAMGRIDDB_API);
+    let mut updated = 0usize;
+
+    let mut targets: Vec<GameRecord> = games
+        .into_iter()
+        .filter(|g| {
+            let missing_scores =
+                g.metadata.hltb_main_hours.is_none() || g.metadata.metacritic_score.is_none();
+            let missing_est_size = !g.is_installed && g.metadata.estimated_size_bytes.is_none();
+            let missing_art = g.metadata.cover_url.is_none()
+                || (g.is_installed
+                    && (g.metadata.cover_local_path.is_none()
+                        || g.metadata.hero_local_path.is_none()));
+            let needs_sgdb_upgrade =
+                has_sgdb && g.is_installed && g.metadata.steamgriddb_id.is_none();
+            force_art
+                || g.metadata.updated_at.is_none()
+                || missing_scores
+                || missing_est_size
+                || missing_art
+                || needs_sgdb_upgrade
+        })
+        .collect();
+
+    // Always enrich installed & favorite games first so the active library populates immediately
+    targets.sort_by(|a, b| {
+        b.is_installed
+            .cmp(&a.is_installed)
+            .then_with(|| b.favorite.cmp(&a.favorite))
+    });
+    targets.truncate(max_count);
+
+    for game in targets {
+        if let Ok(enriched) = metadata::enrich_game(&state.db, &game).await {
+            updated += 1;
+            let _ = app.emit("game-metadata-updated", &enriched);
+        }
+        // Polite delay to avoid rate-limiting external services
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_secret_status(state: State<'_, AppState>) -> Result<SecretStatus, String> {
+    let steam_id = state.db.get_setting("steam_id")?;
+    Ok(SecretStatus {
+        steam_api_key: has_secret(KEY_STEAM_API),
+        steam_id,
+        steamgriddb_api_key: has_secret(KEY_STEAMGRIDDB_API),
+        igdb_client_id: has_secret(KEY_IGDB_CLIENT_ID),
+        igdb_client_secret: has_secret(KEY_IGDB_CLIENT_SECRET),
+        epic_connected: has_secret(KEY_EPIC_REFRESH_TOKEN),
+        gog_connected: has_secret(KEY_GOG_REFRESH_TOKEN),
+    })
+}
+
+#[tauri::command]
+fn save_api_keys(
+    steamgriddb_api_key: Option<String>,
+    igdb_client_id: Option<String>,
+    igdb_client_secret: Option<String>,
+) -> Result<(), String> {
+    if let Some(k) = steamgriddb_api_key {
+        set_secret(KEY_STEAMGRIDDB_API, &k)?;
+    }
+    if let Some(id) = igdb_client_id {
+        set_secret(KEY_IGDB_CLIENT_ID, &id)?;
+    }
+    if let Some(sec) = igdb_client_secret {
+        set_secret(KEY_IGDB_CLIENT_SECRET, &sec)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_accounts(state: State<'_, AppState>) -> Result<Vec<ConnectedAccount>, String> {
+    state.db.list_accounts()
+}
+
+#[tauri::command]
+fn disconnect_account(state: State<'_, AppState>, provider: String) -> Result<(), String> {
+    match provider.as_str() {
+        "steam" => delete_secret(KEY_STEAM_API),
+        "epic" => {
+            delete_secret(KEY_EPIC_ACCESS_TOKEN);
+            delete_secret(KEY_EPIC_REFRESH_TOKEN);
+        }
+        "gog" => {
+            delete_secret(KEY_GOG_ACCESS_TOKEN);
+            delete_secret(KEY_GOG_REFRESH_TOKEN);
+        }
+        _ => {}
+    }
+    state.db.remove_account(&provider)
+}
+
+#[tauri::command]
+async fn login_steam_openid(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let steam_id = integrations::oauth_window::run_steam_openid_popup(app).await?;
+    integrations::steam_api::connect_and_sync_steam_openid(&state.db, steam_id).await
+}
+
+#[tauri::command]
+async fn connect_sync_steam(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+    steam_id: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::steam_api::connect_and_sync_steam(&state.db, api_key, steam_id).await
+}
+
+#[tauri::command]
+async fn login_epic_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let code = integrations::oauth_window::run_epic_oauth_popup(app).await?;
+    integrations::epic_api::connect_and_sync_epic(&state.db, Some(code)).await
+}
+
+#[tauri::command]
+fn get_epic_auth_url() -> String {
+    integrations::epic_api::EPIC_AUTH_URL.to_string()
+}
+
+#[tauri::command]
+async fn connect_sync_epic(
+    state: State<'_, AppState>,
+    authorization_code: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::epic_api::connect_and_sync_epic(&state.db, authorization_code).await
+}
+
+#[tauri::command]
+async fn login_gog_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let code = integrations::oauth_window::run_gog_oauth_popup(app).await?;
+    integrations::gog_api::connect_and_sync_gog(&state.db, Some(code)).await
+}
+
+#[tauri::command]
+fn get_gog_auth_url() -> String {
+    integrations::gog_api::GOG_AUTH_URL.to_string()
+}
+
+#[tauri::command]
+async fn connect_sync_gog(
+    state: State<'_, AppState>,
+    code_or_url: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::gog_api::connect_and_sync_gog(&state.db, code_or_url).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let database = Database::init().expect("SQLite veritabanı başlatılamadı");
+    let state = AppState {
+        db: Arc::new(database),
+        tracker: Arc::new(PlaytimeTracker::new()),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(|app| {
+            // Lightweight system tray so GameLauncher can stay asleep while gaming
+            let show_item = MenuItem::with_id(app, "show", "GameLauncher'ı Göster", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("GameLauncher")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _ = tray.build(app);
+
+            // Force-show and focus the main window even if spawned from a hidden shell
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Keep app in tray when a game is actively being tracked so playtime is never lost
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.tracker.current_status().is_some() {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_games,
+            get_game,
+            add_custom_game,
+            update_game,
+            delete_game,
+            clear_dismissed_games,
+            count_dismissed_games,
+            list_drives,
+            scan_local_games,
+            list_scan_candidates,
+            approve_scan_candidate,
+            ignore_scan_candidate,
+            launch_game,
+            stop_tracking_game,
+            get_running_game,
+            list_play_sessions,
+            open_game_folder,
+            recalculate_disk_size,
+            enrich_game_metadata,
+            enrich_missing_metadata,
+            get_secret_status,
+            save_api_keys,
+            list_accounts,
+            disconnect_account,
+            login_steam_openid,
+            connect_sync_steam,
+            login_epic_oauth,
+            get_epic_auth_url,
+            connect_sync_epic,
+            login_gog_oauth,
+            get_gog_auth_url,
+            connect_sync_gog,
+        ])
+        .run(tauri::generate_context!())
+        .expect("GameLauncher başlatılırken hata oluştu");
+}
