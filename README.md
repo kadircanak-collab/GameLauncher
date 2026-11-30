@@ -54,6 +54,13 @@ npm run tauri build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+## Code Signing Policy & Privacy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Full Code Signing & Privacy Policy: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+- Security Architecture & Vulnerability Reporting: [SECURITY.md](SECURITY.md)
+
 ## Lisans
 
 [MIT](LICENSE)
