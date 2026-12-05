@@ -447,28 +447,93 @@ impl Database {
         Ok(map)
     }
 
-    /// Checks installed games whose `install_path` no longer exists on disk and flips `is_installed = 0`.
+    /// Checks installed games whose `install_path` (or non-Steam `executable_path`) no longer exists on disk
+    /// and flips `is_installed = 0` so uninstalled games never appear in the Installed / Recent shelves.
     pub fn mark_removed_installs_offline(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, install_path FROM games WHERE is_installed = 1 AND install_path IS NOT NULL")
+            .prepare("SELECT id, source, install_path, executable_path FROM games WHERE is_installed = 1")
             .map_err(|e| e.to_string())?;
-        let candidates: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        let candidates: Vec<(String, String, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|e| e.to_string())?
             .flatten()
             .collect();
         drop(stmt);
 
         let mut flipped = 0usize;
-        for (id, path) in candidates {
-            if !path.is_empty() && !std::path::Path::new(&path).exists() {
-                conn.execute("UPDATE games SET is_installed = 0 WHERE id = ?1", params![id])
-                    .map_err(|e| e.to_string())?;
+        for (id, source, install_path, executable_path) in candidates {
+            let folder_missing = match install_path.as_deref().map(str::trim) {
+                Some(p) if !p.is_empty() => !std::path::Path::new(p).is_dir(),
+                _ => true,
+            };
+            let exe_missing = if source == "steam" {
+                false
+            } else {
+                match executable_path.as_deref().map(str::trim) {
+                    Some(e) if !e.is_empty() => !std::path::Path::new(e).exists(),
+                    _ => false,
+                }
+            };
+
+            if folder_missing || exe_missing {
+                conn.execute(
+                    "UPDATE games SET is_installed = 0 WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| e.to_string())?;
                 flipped += 1;
             }
         }
         Ok(flipped)
+    }
+
+    /// Applies authoritative playtime (in seconds) and optional last-played timestamp
+    /// directly from an official platform (Steam, Epic Games, GOG) instead of local guesswork.
+    pub fn apply_platform_playtime(
+        &self,
+        source: &str,
+        external_id: &str,
+        playtime_seconds: i64,
+        last_played_at: Option<&str>,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let clean_secs = playtime_seconds.max(0);
+        // Only record last_played_at when the platform confirms real playtime (> 0s)
+        let effective_last_played = if clean_secs > 0 { last_played_at } else { None };
+        let changed = conn
+            .execute(
+                r#"
+                UPDATE games SET
+                    playtime_seconds = ?3,
+                    last_played_at = CASE
+                        WHEN ?3 = 0 THEN NULL
+                        ELSE COALESCE(?4, last_played_at)
+                    END
+                WHERE source = ?1 AND lower(external_id) = lower(?2)
+                "#,
+                params![source, external_id, clean_secs, effective_last_played],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// Cleans up bogus/accidental "played" timestamps on games with < 60 seconds of recorded time
+    /// (for example from earlier builds where clicking YÜKLE / AÇ started a brief local session).
+    pub fn sanitize_false_playtime_records(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let _ = conn.execute("DELETE FROM play_sessions WHERE duration_seconds < 60", []);
+        let cleaned = conn
+            .execute(
+                r#"
+                UPDATE games
+                SET playtime_seconds = 0, last_played_at = NULL
+                WHERE playtime_seconds < 60 AND last_played_at IS NOT NULL
+                "#,
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cleaned)
     }
 
     pub fn update_disk_size(&self, game_id: &str, bytes: i64) -> Result<(), String> {

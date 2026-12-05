@@ -58,6 +58,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
     }
 
     let uninstalled_count = db.mark_removed_installs_offline().unwrap_or(0);
+    let _ = db.sanitize_false_playtime_records();
     let total_games = db.list_games(false)?.len();
 
     Ok(QuickSyncResult {

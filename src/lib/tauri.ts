@@ -52,6 +52,12 @@ export const api = {
   launchGame: (gameId: string) =>
     invoke<RunningGameStatus>("launch_game", { gameId }),
 
+  openGameStorePage: (gameId: string) =>
+    invoke<void>("open_game_store_page", { gameId }),
+
+  syncPlatformPlaytimes: () =>
+    invoke<number>("sync_platform_playtimes"),
+
   stopTrackingGame: () => invoke<void>("stop_tracking_game"),
 
   getRunningGame: () => invoke<RunningGameStatus | null>("get_running_game"),

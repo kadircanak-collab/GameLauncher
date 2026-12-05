@@ -2,7 +2,7 @@ use crate::db::models::{GameMetadata, NewGameInput};
 use crate::scanners::DiscoveredGame;
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,7 @@ pub fn scan_steam_games() -> Vec<DiscoveredGame> {
         return Vec::new();
     };
 
+    let local_playtimes = read_local_steam_playtimes(&steam_root);
     let library_dirs = parse_library_folders(&steam_root);
     let mut seen_appids = HashSet::new();
     let mut results = Vec::new();
@@ -48,8 +49,33 @@ pub fn scan_steam_games() -> Vec<DiscoveredGame> {
                 continue;
             }
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Some(game) = parse_acf_manifest(&content, &steamapps) {
+                if let Some(mut game) = parse_acf_manifest(&content, &steamapps) {
+                    // Verify the actual game install folder exists on disk (skip stale leftover .acf files)
+                    let folder_ok = game
+                        .input
+                        .install_path
+                        .as_deref()
+                        .map(|p| Path::new(p).is_dir())
+                        .unwrap_or(false);
+                    if !folder_ok {
+                        continue;
+                    }
+
                     if let Some(ref ext_id) = game.input.external_id {
+                        if let Some((secs, last_played)) = local_playtimes.get(ext_id) {
+                            game.input.playtime_seconds = *secs;
+                            if *secs > 0 {
+                                if last_played.is_some() {
+                                    game.input.last_played_at = last_played.clone();
+                                }
+                            } else {
+                                game.input.last_played_at = None;
+                            }
+                        } else if game.input.playtime_seconds == 0 {
+                            // Do not mark as "played" from .acf LastPlayed if Steam shows 0 playtime
+                            game.input.last_played_at = None;
+                        }
+
                         if seen_appids.insert(ext_id.clone()) {
                             results.push(game);
                         }
@@ -60,6 +86,128 @@ pub fn scan_steam_games() -> Vec<DiscoveredGame> {
     }
 
     results
+}
+
+/// Reads official Steam playtime (seconds) and last-played ISO timestamp for EVERY Steam game
+/// directly from Steam's local `userdata\*\config\localconfig.vdf` (instant & offline).
+pub fn read_all_local_steam_playtimes() -> HashMap<String, (i64, Option<String>)> {
+    let Some(steam_root) = detect_steam_root() else {
+        return HashMap::new();
+    };
+    read_local_steam_playtimes(&steam_root)
+}
+
+fn read_local_steam_playtimes(steam_root: &Path) -> HashMap<String, (i64, Option<String>)> {
+    let mut map: HashMap<String, (i64, Option<String>)> = HashMap::new();
+    let userdata = steam_root.join("userdata");
+    let Ok(users) = fs::read_dir(&userdata) else {
+        return map;
+    };
+
+    for entry in users.flatten() {
+        let cfg = entry.path().join("config").join("localconfig.vdf");
+        if !cfg.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&cfg) else {
+            continue;
+        };
+        for (appid, (secs, last)) in parse_localconfig_playtimes(&content) {
+            map.entry(appid)
+                .and_modify(|existing| {
+                    if secs > existing.0 {
+                        existing.0 = secs;
+                    }
+                    if let Some(ref l) = last {
+                        if existing.1.as_deref().map(|e| l.as_str() > e).unwrap_or(true) {
+                            existing.1 = Some(l.clone());
+                        }
+                    }
+                })
+                .or_insert((secs, last));
+        }
+    }
+
+    map
+}
+
+/// Parses Steam `localconfig.vdf` `"apps"` blocks to extract official `"Playtime"` (minutes)
+/// and `"LastPlayed"` (Unix timestamp) for every AppID without external dependencies.
+pub fn parse_localconfig_playtimes(content: &str) -> HashMap<String, (i64, Option<String>)> {
+    let mut out = HashMap::new();
+    let appid_re = Regex::new(r#"^\s*"(\d{2,10})"\s*$"#).unwrap();
+    let kv_re = Regex::new(r#"(?i)^\s*"(Playtime|LastPlayed)"\s+"(\d+)""#).unwrap();
+
+    let mut lines = content.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(cap) = appid_re.captures(line) else {
+            continue;
+        };
+        let appid = cap[1].to_string();
+
+        // Check that the next non-empty line opens a block `{`
+        let mut opened = false;
+        while let Some(peek) = lines.peek() {
+            let trimmed = peek.trim();
+            if trimmed.is_empty() {
+                lines.next();
+                continue;
+            }
+            if trimmed == "{" {
+                lines.next();
+                opened = true;
+            }
+            break;
+        }
+        if !opened {
+            continue;
+        }
+
+        let mut depth: i32 = 1;
+        let mut playtime_mins: Option<i64> = None;
+        let mut last_played_ts: Option<i64> = None;
+
+        while let Some(inner) = lines.next() {
+            let trimmed = inner.trim();
+            if trimmed == "{" {
+                depth += 1;
+                continue;
+            }
+            if trimmed == "}" {
+                depth -= 1;
+                if depth <= 0 {
+                    break;
+                }
+                continue;
+            }
+            if depth == 1 {
+                if let Some(kv) = kv_re.captures(inner) {
+                    let key = kv[1].to_lowercase();
+                    if let Ok(val) = kv[2].parse::<i64>() {
+                        if key == "playtime" {
+                            playtime_mins = Some(val.max(0));
+                        } else if key == "lastplayed" && val > 0 {
+                            last_played_ts = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mins) = playtime_mins {
+            let secs = mins * 60;
+            let last_iso = if secs > 0 {
+                last_played_ts
+                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                    .map(|dt| dt.to_rfc3339())
+            } else {
+                None
+            };
+            out.insert(appid, (secs, last_iso));
+        }
+    }
+
+    out
 }
 
 fn detect_steam_root() -> Option<PathBuf> {
@@ -130,6 +278,14 @@ pub fn parse_acf_manifest(content: &str, steamapps_dir: &Path) -> Option<Discove
     let appid = extract_vdf_field(content, "appid")?;
     let name = extract_vdf_field(content, "name")?;
     let installdir = extract_vdf_field(content, "installdir")?;
+
+    // Steam StateFlags bit 4 (0x04) = StateFullyInstalled. Skip queued/uninstalled/incomplete manifests!
+    if let Some(flags) = extract_vdf_field(content, "StateFlags").and_then(|s| s.parse::<u32>().ok())
+    {
+        if (flags & 4) == 0 {
+            return None;
+        }
+    }
 
     if IGNORED_STEAM_APPIDS.contains(&appid.as_str()) {
         return None;
@@ -255,5 +411,43 @@ mod tests {
         }
         "#;
         assert!(parse_acf_manifest(sample, Path::new(r"C:\Steam\steamapps")).is_none());
+    }
+
+    #[test]
+    fn test_parse_localconfig_playtimes() {
+        let sample = r#"
+        "UserLocalConfigStore"
+        {
+            "Software"
+            {
+                "Valve"
+                {
+                    "Steam"
+                    {
+                        "apps"
+                        {
+                            "730"
+                            {
+                                "LastPlayed" "1730000000"
+                                "Playtime" "125"
+                            }
+                            "570"
+                            {
+                                "LastPlayed" "1730000000"
+                                "Playtime" "0"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#;
+        let map = parse_localconfig_playtimes(sample);
+        let (cs_secs, cs_last) = map.get("730").unwrap();
+        assert_eq!(*cs_secs, 125 * 60);
+        assert!(cs_last.is_some());
+        let (dota_secs, dota_last) = map.get("570").unwrap();
+        assert_eq!(*dota_secs, 0);
+        assert!(dota_last.is_none());
     }
 }

@@ -99,6 +99,8 @@ pub async fn connect_and_sync_gog(
         _ => None,
     };
 
+    let galaxy_stats = crate::scanners::gog::read_gog_galaxy_playtimes_and_dates();
+
     let mut page = 1u32;
     let mut fetched = 0usize;
     let mut added = 0usize;
@@ -149,6 +151,10 @@ pub async fn connect_and_sync_gog(
             }
 
             let ext_id = prod.id.to_string();
+            let (galaxy_secs, galaxy_last) = galaxy_stats
+                .get(&ext_id)
+                .cloned()
+                .unwrap_or((0, None));
             let input = NewGameInput {
                 title,
                 source: "gog".into(),
@@ -158,8 +164,8 @@ pub async fn connect_and_sync_gog(
                 launch_uri: Some(format!("goggalaxy://openGameView/{ext_id}")),
                 is_installed: false,
                 disk_size_bytes: None,
-                playtime_seconds: 0,
-                last_played_at: None,
+                playtime_seconds: galaxy_secs,
+                last_played_at: if galaxy_secs > 0 { galaxy_last.clone() } else { None },
             };
             if db.is_game_dismissed(&input).unwrap_or(false) {
                 continue;
@@ -167,6 +173,14 @@ pub async fn connect_and_sync_gog(
 
             fetched += 1;
             let (game_id, inserted) = db.upsert_game(&input)?;
+            if galaxy_secs > 0 {
+                let _ = db.apply_platform_playtime(
+                    "gog",
+                    &ext_id,
+                    galaxy_secs,
+                    galaxy_last.as_deref(),
+                );
+            }
 
             if inserted {
                 added += 1;
@@ -192,7 +206,7 @@ pub async fn connect_and_sync_gog(
                 } else {
                     Some(format!("{base}_bg_crop_1680x655.jpg"))
                 };
-                let _ = db.upsert_metadata(
+                let _ = db.upsert_initial_metadata(
                     &game_id,
                     &GameMetadata {
                         cover_url: Some(cover_url),

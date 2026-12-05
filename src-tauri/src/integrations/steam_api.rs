@@ -153,6 +153,7 @@ async fn sync_steam_public_xml(db: &Database, sid: String) -> Result<SyncSummary
 
         fetched += 1;
         let (game_id, inserted) = db.upsert_game(&input)?;
+        let _ = db.apply_platform_playtime("steam", &appid, playtime_seconds, None);
 
         if inserted {
             added += 1;
@@ -160,7 +161,7 @@ async fn sync_steam_public_xml(db: &Database, sid: String) -> Result<SyncSummary
             updated += 1;
         }
 
-        let _ = db.upsert_metadata(
+        let _ = db.upsert_initial_metadata(
             &game_id,
             &GameMetadata {
                 cover_url: Some(format!(
@@ -340,11 +341,14 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
         }
         let appid = g.appid.to_string();
         let playtime_seconds = g.playtime_forever.unwrap_or(0).max(0) * 60;
-        let last_played_at = g
-            .rtime_last_played
-            .filter(|&ts| ts > 0)
-            .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-            .map(|dt| dt.to_rfc3339());
+        let last_played_at = if playtime_seconds > 0 {
+            g.rtime_last_played
+                .filter(|&ts| ts > 0)
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                .map(|dt| dt.to_rfc3339())
+        } else {
+            None
+        };
 
         let input = NewGameInput {
             title,
@@ -356,13 +360,19 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
             is_installed: false,
             disk_size_bytes: None,
             playtime_seconds,
-            last_played_at,
+            last_played_at: last_played_at.clone(),
         };
         if db.is_game_dismissed(&input).unwrap_or(false) {
             continue;
         }
 
         let (game_id, inserted) = db.upsert_game(&input)?;
+        let _ = db.apply_platform_playtime(
+            "steam",
+            &appid,
+            playtime_seconds,
+            last_played_at.as_deref(),
+        );
 
         if inserted {
             added += 1;
@@ -370,7 +380,7 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
             updated += 1;
         }
 
-        let _ = db.upsert_metadata(
+        let _ = db.upsert_initial_metadata(
             &game_id,
             &GameMetadata {
                 cover_url: Some(format!(

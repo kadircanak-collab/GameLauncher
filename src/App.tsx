@@ -26,6 +26,7 @@ export function App() {
     setUpdateProgress,
     upsertLocalGame,
     refreshGames,
+    syncPlatformPlaytimes,
   } = useLauncherStore();
 
   useEffect(() => {
@@ -42,7 +43,7 @@ export function App() {
     });
     const unlistenEnd = listen<string>("game-session-ended", () => {
       setRunningGame(null);
-      refreshGames();
+      syncPlatformPlaytimes().finally(() => refreshGames());
     });
     const unlistenMeta = listen<GameRecord>("game-metadata-updated", (ev) => {
       upsertLocalGame(ev.payload);
@@ -57,7 +58,7 @@ export function App() {
       unlistenMeta.then((f) => f()).catch(() => {});
       unlistenUpdate.then((f) => f()).catch(() => {});
     };
-  }, [isTauriRuntime, bootstrap, setRunningGame, setUpdateProgress, upsertLocalGame, refreshGames]);
+  }, [isTauriRuntime, bootstrap, setRunningGame, setUpdateProgress, upsertLocalGame, refreshGames, syncPlatformPlaytimes]);
 
   const selectedGame = useMemo(
     () => games.find((g) => g.id === selectedGameId) ?? null,

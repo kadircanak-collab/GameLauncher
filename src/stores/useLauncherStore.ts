@@ -94,6 +94,8 @@ interface LauncherStore {
   enrichSingleGame: (gameId: string) => Promise<void>;
   enrichAllMissing: (forceArtwork?: boolean) => Promise<void>;
   launchGame: (gameId: string) => Promise<void>;
+  openStorePage: (gameId: string) => Promise<void>;
+  syncPlatformPlaytimes: () => Promise<void>;
   stopTracking: () => Promise<void>;
 }
 
@@ -235,7 +237,8 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
           try {
             const delta = await api.quickSyncNewGames();
             newlyAddedIds = delta.newGameIds;
-            if (delta.addedCount > 0 || delta.uninstalledCount > 0) {
+            const playtimeUpdated = await api.syncPlatformPlaytimes().catch(() => 0);
+            if (delta.addedCount > 0 || delta.uninstalledCount > 0 || playtimeUpdated > 0) {
               const freshGames = await api.listGames(false);
               set({ games: freshGames });
               if (delta.addedCount > 0) {
@@ -428,9 +431,29 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
     try {
       const status = await api.launchGame(gameId);
       set({ runningGame: status });
-      get().showToast("success", `"${status.title}" başlatıldı — süre takibi aktif.`);
+      get().showToast("success", `"${status.title}" başlatıldı.`);
     } catch (err) {
       get().showToast("error", String(err));
+    }
+  },
+
+  openStorePage: async (gameId) => {
+    try {
+      await api.openGameStorePage(gameId);
+      get().showToast("info", "Platform istemcisi / yükleme sayfası açılıyor...");
+    } catch (err) {
+      get().showToast("error", String(err));
+    }
+  },
+
+  syncPlatformPlaytimes: async () => {
+    try {
+      const updated = await api.syncPlatformPlaytimes();
+      if (updated > 0) {
+        await get().refreshGames();
+      }
+    } catch {
+      // ignore offline errors
     }
   },
 
@@ -438,8 +461,9 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
     try {
       await api.stopTrackingGame();
       set({ runningGame: null });
+      await get().syncPlatformPlaytimes();
       await get().refreshGames();
-      get().showToast("info", "Oynama süresi oturumu kaydedildi.");
+      get().showToast("info", "Oturum sonlandırıldı.");
     } catch (err) {
       get().showToast("error", String(err));
     }

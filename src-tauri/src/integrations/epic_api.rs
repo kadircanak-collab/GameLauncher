@@ -76,6 +76,14 @@ struct EpicCategory {
     path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct EpicPlaytimeEntry {
+    #[serde(rename = "artifactId")]
+    artifact_id: String,
+    #[serde(rename = "totalTime")]
+    total_time: Option<i64>,
+}
+
 /// Exchanges an Epic OAuth authorization code (or refreshes an existing token),
 /// resolves real official titles, cover art, splash art, developer, and descriptions
 /// via Epic's Catalog Bulk API (filtering out DLCs, add-ons, soundtracks, and Unreal assets),
@@ -205,9 +213,12 @@ pub async fn connect_and_sync_epic(
         }
     }
 
-    let catalog_map = fetch_epic_catalog_bulk(&client, &token_resp.access_token, ns_to_ids).await;
+    let (catalog_map, playtime_map) = tokio::join!(
+        fetch_epic_catalog_bulk(&client, &token_resp.access_token, ns_to_ids),
+        fetch_epic_playtimes(&client, &token_resp.access_token, &token_resp.account_id)
+    );
 
-    // 3. Upsert ONLY verified real base games with official titles + official Epic artwork
+    // 3. Upsert ONLY verified real base games with official titles + official Epic artwork & playtime
     let mut fetched = 0usize;
     let mut added = 0usize;
     let mut updated = 0usize;
@@ -261,16 +272,18 @@ pub async fn connect_and_sync_epic(
             ))
         };
 
+        let official_playtime = playtime_map.get(&app_name).copied().unwrap_or(0).max(0);
+
         let input = NewGameInput {
             title,
             source: "epic".into(),
-            external_id: Some(app_name),
+            external_id: Some(app_name.clone()),
             install_path: None,
             executable_path: None,
             launch_uri,
             is_installed: false,
             disk_size_bytes: None,
-            playtime_seconds: 0,
+            playtime_seconds: official_playtime,
             last_played_at: None,
         };
 
@@ -281,6 +294,11 @@ pub async fn connect_and_sync_epic(
         fetched += 1;
         let (game_id, inserted) = db.upsert_game(&input)?;
         kept_game_ids.insert(game_id.clone());
+
+        // Apply Epic's authoritative official playtime directly
+        if let Some(&secs) = playtime_map.get(&app_name) {
+            let _ = db.apply_platform_playtime("epic", &app_name, secs, None);
+        }
 
         if inserted {
             added += 1;
@@ -310,7 +328,7 @@ pub async fn connect_and_sync_epic(
                 || summary.is_some()
                 || developer.is_some()
             {
-                let _ = db.upsert_metadata(
+                let _ = db.upsert_initial_metadata(
                     &game_id,
                     &GameMetadata {
                         cover_url,
@@ -348,6 +366,108 @@ pub async fn connect_and_sync_epic(
         games_added: added,
         games_updated: updated,
     })
+}
+
+/// Lightweight official Epic Games playtime-only sync (does not re-fetch catalog or covers).
+/// Uses Epic's official `library-service` Playtime Tracking API (`totalTime` in seconds).
+pub async fn sync_epic_playtimes(db: &Database) -> Result<usize, String> {
+    let Some(refresh) = get_secret(KEY_EPIC_REFRESH_TOKEN) else {
+        return Ok(0);
+    };
+
+    let client = Client::builder()
+        .user_agent("UELauncher/11.0.1-14907503+++Portal+Release-Live Windows/10.0.19041.1.256.64bit")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // Try existing access_token + stored account_id first to avoid unnecessary refresh calls
+    let stored_account_id = db
+        .list_accounts()
+        .ok()
+        .and_then(|list| list.into_iter().find(|a| a.provider == "epic"))
+        .map(|a| a.account_id);
+
+    let (access_token, account_id) = match (get_secret(KEY_EPIC_ACCESS_TOKEN), stored_account_id) {
+        (Some(tok), Some(acc_id)) if !tok.is_empty() && !acc_id.is_empty() => {
+            let probe = fetch_epic_playtimes(&client, &tok, &acc_id).await;
+            if !probe.is_empty() {
+                let mut updated = 0usize;
+                for (artifact_id, secs) in probe {
+                    if db.apply_platform_playtime("epic", &artifact_id, secs, None).unwrap_or(false)
+                    {
+                        updated += 1;
+                    }
+                }
+                return Ok(updated);
+            }
+            refresh_epic_token_for_playtime(&client, &refresh).await?
+        }
+        _ => refresh_epic_token_for_playtime(&client, &refresh).await?,
+    };
+
+    let map = fetch_epic_playtimes(&client, &access_token, &account_id).await;
+    let mut updated = 0usize;
+    for (artifact_id, secs) in map {
+        if db
+            .apply_platform_playtime("epic", &artifact_id, secs, None)
+            .unwrap_or(false)
+        {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+async fn refresh_epic_token_for_playtime(
+    client: &Client,
+    refresh: &str,
+) -> Result<(String, String), String> {
+    let resp = client
+        .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
+        .header("Authorization", EPIC_BASIC_AUTH)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("token_type", "eg1"),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Epic token refresh failed ({})", resp.status()));
+    }
+    let token_resp: EpicTokenResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let _ = set_secret(KEY_EPIC_ACCESS_TOKEN, &token_resp.access_token);
+    let _ = set_secret(KEY_EPIC_REFRESH_TOKEN, &token_resp.refresh_token);
+    Ok((token_resp.access_token, token_resp.account_id))
+}
+
+/// Fetches official Epic Games playtime totals (`artifactId -> totalTime` in seconds)
+/// directly from Epic's `library-service` Playtime API.
+async fn fetch_epic_playtimes(
+    client: &Client,
+    access_token: &str,
+    account_id: &str,
+) -> HashMap<String, i64> {
+    let url = format!(
+        "https://library-service.live.use1a.on.epicgames.com/library/api/public/playtime/account/{}/all",
+        urlencoding::encode(account_id)
+    );
+    let resp = match client.get(&url).bearer_auth(access_token).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return HashMap::new(),
+    };
+    let Ok(entries) = resp.json::<Vec<EpicPlaytimeEntry>>().await else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(secs) = entry.total_time {
+            map.insert(entry.artifact_id, secs.max(0));
+        }
+    }
+    map
 }
 
 /// Fetches official catalog items from Epic's Catalog Bulk API in parallel (8 concurrent batches).

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -187,11 +188,18 @@ async fn launch_game(
         .get_game(&game_id)?
         .ok_or_else(|| "Oyun bulunamadı".to_string())?;
 
+    if !game.is_installed {
+        return Err("Bu oyun bilgisayarda yüklü değil. Kurmak için mağaza/yükle seçeneğini kullanın.".into());
+    }
+
     let app_for_launch = app.clone();
     let game_for_launch = game.clone();
     let pid = tokio::task::spawn_blocking(move || launch_game_process(&app_for_launch, &game_for_launch))
         .await
         .map_err(|e| format!("Başlatma görevi hatası: {e}"))??;
+
+    // For Steam, Epic, and GOG, official playtime comes directly from those platforms (never local guesswork!)
+    let record_local_playtime = !matches!(game.source.as_str(), "steam" | "epic" | "gog");
 
     state.tracker.start_tracking(
         app.clone(),
@@ -201,6 +209,7 @@ async fn launch_game(
         pid,
         game.executable_path.clone(),
         game.install_path.clone(),
+        record_local_playtime,
     );
 
     // Minimize GameLauncher smoothly when a game launches so WebView2 releases GPU/fullscreen focus
@@ -213,6 +222,78 @@ async fn launch_game(
         .tracker
         .current_status()
         .ok_or_else(|| "Oyun oturumu başlatılamadı".to_string())
+}
+
+/// Opens an uninstalled game's platform store/install URI cleanly via ShellExecuteW
+/// WITHOUT starting a play session or marking the game as played!
+#[tauri::command]
+fn open_game_store_page(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<(), String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+
+    let uri = if game.source == "steam" {
+        if let Some(ref ext_id) = game.external_id {
+            format!("steam://install/{ext_id}")
+        } else {
+            game.launch_uri
+                .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
+        }
+    } else {
+        game.launch_uri
+            .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
+    };
+
+    app.opener()
+        .open_url(&uri, None::<&str>)
+        .map_err(|e| format!("Platform sayfası açılamadı ({uri}): {e}"))
+}
+
+/// Syncs official playtimes directly from Steam (`localconfig.vdf`), GOG (`galaxy-2.0.db`),
+/// and Epic Games' official Playtime Tracking API, and strips bogus < 60s "played" flags.
+#[tauri::command]
+async fn sync_platform_playtimes(state: State<'_, AppState>) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+
+    // 1. Offline instant sync from local Steam localconfig.vdf + GOG galaxy-2.0.db + false-played cleanup
+    let local_updated = tokio::task::spawn_blocking(move || -> usize {
+        let mut count = 0usize;
+        let _ = db.sanitize_false_playtime_records();
+
+        for (appid, (secs, last_played)) in scanners::steam::read_all_local_steam_playtimes() {
+            if db
+                .apply_platform_playtime("steam", &appid, secs, last_played.as_deref())
+                .unwrap_or(false)
+            {
+                count += 1;
+            }
+        }
+
+        for (gog_id, (secs, last_played)) in scanners::gog::read_gog_galaxy_playtimes_and_dates() {
+            if db
+                .apply_platform_playtime("gog", &gog_id, secs, last_played.as_deref())
+                .unwrap_or(false)
+            {
+                count += 1;
+            }
+        }
+
+        count
+    })
+    .await
+    .unwrap_or(0);
+
+    // 2. Official Epic Games Playtime API sync (when Epic account is connected)
+    let epic_updated = integrations::epic_api::sync_epic_playtimes(&state.db)
+        .await
+        .unwrap_or(0);
+
+    Ok(local_updated + epic_updated)
 }
 
 #[tauri::command]
@@ -577,6 +658,8 @@ pub fn run() {
             approve_scan_candidate,
             ignore_scan_candidate,
             launch_game,
+            open_game_store_page,
+            sync_platform_playtimes,
             stop_tracking_game,
             get_running_game,
             list_play_sessions,

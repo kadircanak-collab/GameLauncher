@@ -15,6 +15,7 @@ pub struct ActiveSession {
     pub pid: Option<u32>,
     pub exe_name: Option<String>,
     pub install_dir_lower: Option<String>,
+    pub record_local_playtime: bool,
 }
 
 pub struct PlaytimeTracker {
@@ -42,6 +43,9 @@ impl PlaytimeTracker {
 
     /// Starts lightweight background monitoring for a launched game on a dedicated OS thread
     /// (never blocking Tokio or the UI thread). Restores GameLauncher smoothly when the game exits.
+    /// For Steam/Epic/GOG (`record_local_playtime = false`), authoritative playtime comes directly
+    /// from the platform instead of local process timing.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_tracking(
         &self,
         app: AppHandle,
@@ -51,6 +55,7 @@ impl PlaytimeTracker {
         pid: Option<u32>,
         executable_path: Option<String>,
         install_path: Option<String>,
+        record_local_playtime: bool,
     ) {
         let exe_name = executable_path
             .as_deref()
@@ -67,6 +72,7 @@ impl PlaytimeTracker {
             pid,
             exe_name: exe_name.clone(),
             install_dir_lower: install_dir_lower.clone(),
+            record_local_playtime,
         };
 
         if let Ok(mut guard) = self.active.lock() {
@@ -140,7 +146,9 @@ impl PlaytimeTracker {
                 }
             }
 
-            if ever_seen && duration >= 5 {
+            // Only record local playtime for non-Steam/Epic/GOG titles, and require >= 60s of real play
+            // so accidental clicks or instant exits never falsely mark a game as played!
+            if record_local_playtime && ever_seen && duration >= 60 {
                 let _ = db.record_play_session(
                     &game_id,
                     &started_at.to_rfc3339(),
@@ -167,7 +175,7 @@ impl PlaytimeTracker {
         if let Some(session) = popped {
             let ended_at = Utc::now();
             let duration = (ended_at - session.started_at).num_seconds().max(0);
-            if duration >= 5 {
+            if session.record_local_playtime && duration >= 60 {
                 db.record_play_session(
                     &session.game_id,
                     &session.started_at.to_rfc3339(),

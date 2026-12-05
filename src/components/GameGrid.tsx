@@ -32,6 +32,7 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
   const {
     selectGame,
     launchGame,
+    openStorePage,
     stopTracking,
     runningGame,
     showToast,
@@ -121,7 +122,7 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
 
   async function handleStoreAction() {
     if (game.launchUri) {
-      await launchGame(game.id);
+      await openStorePage(game.id);
     } else {
       selectGame(game.id);
     }
@@ -376,7 +377,7 @@ export function GameGrid() {
   const recentGames = useMemo(() => {
     if (!isSteamShelfMode) return [];
     return [...games]
-      .filter((g) => g.lastPlayedAt)
+      .filter((g) => g.isInstalled && g.lastPlayedAt && g.playtimeSeconds >= 60)
       .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""))
       .slice(0, 6);
   }, [games, isSteamShelfMode]);
@@ -429,7 +430,7 @@ export function GameGrid() {
 
     const installed = pool.filter((g) => g.isInstalled);
     const lastPlayed = [...installed]
-      .filter((g) => g.lastPlayedAt)
+      .filter((g) => g.lastPlayedAt && g.playtimeSeconds >= 60)
       .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""))[0];
     if (lastPlayed) return lastPlayed;
 

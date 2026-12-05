@@ -43,6 +43,7 @@ export function GameDetail({ game }: Props) {
     deleteGame,
     enrichSingleGame,
     launchGame,
+    openStorePage,
     stopTracking,
     runningGame,
     isEnriching,
@@ -121,7 +122,7 @@ export function GameDetail({ game }: Props) {
 
   async function handleStoreAction() {
     if (game.launchUri) {
-      await launchGame(game.id);
+      await openStorePage(game.id);
     } else {
       showToast("info", "Bu oyun kurulu değil. Kurulum klasörünü düzenlemeden ekleyebilirsiniz.");
     }
@@ -281,7 +282,9 @@ export function GameDetail({ game }: Props) {
                 Son Oynama
               </div>
               <div className="text-sm font-semibold text-[#c4d3e2]">
-                {formatRelativeDate(game.lastPlayedAt)}
+                {game.playtimeSeconds >= 60 && game.lastPlayedAt
+                  ? formatRelativeDate(game.lastPlayedAt)
+                  : "Hiç oynanmadı"}
               </div>
             </div>
             {game.isInstalled ? (

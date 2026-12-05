@@ -1,7 +1,7 @@
 {
   "name": "game-launcher",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Windows için düşük kaynak tüketimli, Steam benzeri yerel oyun launcher",
   "type": "module",
   "scripts": {

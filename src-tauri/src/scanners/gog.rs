@@ -14,8 +14,8 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
-    // Optional playtime map from local GOG Galaxy 2.0 SQLite DB
-    let galaxy_playtimes = read_gog_galaxy_playtimes();
+    // Official playtime & last-played map from local GOG Galaxy 2.0 SQLite DB
+    let galaxy_stats = read_gog_galaxy_playtimes_and_dates();
 
     #[cfg(target_os = "windows")]
     {
@@ -44,7 +44,7 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                if !Path::new(&install_path).exists() {
+                if !Path::new(&install_path).is_dir() {
                     continue;
                 }
 
@@ -54,7 +54,10 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
                     .filter(|s| !s.is_empty());
 
                 let disk_size = compute_dir_size_bytes(Path::new(&install_path)) as i64;
-                let playtime_secs = galaxy_playtimes.get(&game_id).copied().unwrap_or(0);
+                let (playtime_secs, last_played_at) = galaxy_stats
+                    .get(&game_id)
+                    .cloned()
+                    .unwrap_or((0, None));
 
                 results.push(DiscoveredGame {
                     input: NewGameInput {
@@ -67,7 +70,7 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
                         is_installed: true,
                         disk_size_bytes: if disk_size > 0 { Some(disk_size) } else { None },
                         playtime_seconds: playtime_secs,
-                        last_played_at: None,
+                        last_played_at: if playtime_secs > 0 { last_played_at } else { None },
                     },
                     initial_metadata: None,
                 });
@@ -78,14 +81,15 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
     results
 }
 
-fn read_gog_galaxy_playtimes() -> HashMap<String, i64> {
-    let mut map = HashMap::new();
+/// Reads official GOG Galaxy 2.0 playtimes (seconds) and last-played timestamps
+/// directly from `C:\ProgramData\GOG.com\Galaxy\storage\galaxy-2.0.db` (read-only).
+pub fn read_gog_galaxy_playtimes_and_dates() -> HashMap<String, (i64, Option<String>)> {
+    let mut map: HashMap<String, (i64, Option<String>)> = HashMap::new();
     let db_path = PathBuf::from(r"C:\ProgramData\GOG.com\Galaxy\storage\galaxy-2.0.db");
     if !db_path.exists() {
         return map;
     }
 
-    // Open read-only to avoid locking GOG Galaxy
     let Ok(conn) = Connection::open_with_flags(
         &db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -93,18 +97,36 @@ fn read_gog_galaxy_playtimes() -> HashMap<String, i64> {
         return map;
     };
 
-    let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = conn.prepare(
         "SELECT releaseKey, minutesInGame FROM GameTimes WHERE releaseKey LIKE 'gog_%'",
-    ) else {
-        return map;
-    };
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if let Some(id) = row.0.strip_prefix("gog_") {
+                    map.insert(id.to_string(), (row.1.max(0) * 60, None));
+                }
+            }
+        }
+    }
 
-    if let Ok(rows) = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    }) {
-        for row in rows.flatten() {
-            if let Some(id) = row.0.strip_prefix("gog_") {
-                map.insert(id.to_string(), row.1.max(0) * 60);
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT gameReleaseKey, lastPlayedDate FROM LastPlayedDates WHERE gameReleaseKey LIKE 'gog_%'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if let (Some(id), Some(date)) = (row.0.strip_prefix("gog_"), row.1) {
+                    if !date.trim().is_empty() {
+                        if let Some(entry) = map.get_mut(id) {
+                            if entry.0 > 0 {
+                                entry.1 = Some(date);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
