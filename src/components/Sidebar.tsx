@@ -1,6 +1,5 @@
 import {
   ChevronDown,
-  Gamepad2,
   Heart,
   Home,
   PlayCircle,
@@ -297,12 +296,12 @@ export function Sidebar() {
           </span>
         </button>
 
-        <div
+        <img
+          src="/app-logo.png"
+          alt="GameLauncher"
           title="GameLauncher"
-          className="w-8 h-8 rounded-[5px] bg-[#17202a] border border-[#22303f] flex items-center justify-center shrink-0"
-        >
-          <Gamepad2 className="w-4 h-4 text-[#3898db]" />
-        </div>
+          className="w-8 h-8 rounded-[7px] shrink-0 select-none"
+        />
       </div>
 
       {/* Steam-style Search & Ready-to-Play Quick Filter Bar */}
