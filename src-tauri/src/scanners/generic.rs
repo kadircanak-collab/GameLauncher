@@ -103,6 +103,8 @@ const BLACKLISTED_DIR_NAMES: &[&str] = &[
     "xboxgames",
     "riot games",
     "riot vanguard",
+    "ubisoft",
+    "ubisoft game launcher",
     "electronic arts",
     "battle.net",
 ];

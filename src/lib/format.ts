@@ -80,6 +80,8 @@ export function sourceLabel(source: string): string {
       return "Xbox";
     case "riot":
       return "Riot Games";
+    case "ubisoft":
+      return "Ubisoft Connect";
     default:
       return "Harici";
   }
@@ -97,6 +99,8 @@ export function sourceBadgeClass(source: string): string {
       return "bg-[#103b1d]/90 text-[#6ee787] border-[#22c55e]/40";
     case "riot":
       return "bg-[#4a151b]/90 text-[#fda4af] border-[#f43f5e]/40";
+    case "ubisoft":
+      return "bg-[#132145]/90 text-[#8ab4ff] border-[#4f80ff]/40";
     default:
       return "bg-[#14332a]/90 text-[#5eead4] border-[#2dd4bf]/30";
   }

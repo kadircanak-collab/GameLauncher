@@ -64,8 +64,8 @@ pub fn launch_game_process(app: &AppHandle, game: &GameRecord) -> Result<Option<
         }
     }
 
-    // 3. Steam / Epic platform URIs -> native ShellExecuteW (preserves %3A and & params intact!)
-    if matches!(game.source.as_str(), "steam" | "epic") {
+    // 3. Steam / Epic / Ubisoft Connect platform URIs -> native ShellExecuteW (preserves %3A and & params intact!)
+    if matches!(game.source.as_str(), "steam" | "epic" | "ubisoft") {
         if let Some(ref uri) = game.launch_uri {
             app.opener()
                 .open_url(uri, None::<&str>)

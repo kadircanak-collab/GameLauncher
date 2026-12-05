@@ -133,21 +133,37 @@ impl Database {
                     .optional()
                     .map_err(|e| e.to_string())?;
             }
+            // If an uninstalled Epic/Steam cloud entry matches an already-installed Ubisoft Connect game,
+            // reuse the installed Ubisoft entry instead of creating an uninstalled duplicate card!
+            if found.is_none()
+                && !input.is_installed
+                && matches!(input.source.as_str(), "epic" | "steam")
+                && !norm.is_empty()
+            {
+                found = conn
+                    .query_row(
+                        "SELECT id FROM games WHERE source = 'ubisoft' AND is_installed = 1 AND normalized_title = ?1",
+                        params![norm],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+            }
             found
         };
 
         if let Some(id) = existing_id {
             // Merge carefully without erasing existing installed status or higher playtime,
-            // and keep normalized_title in sync when an opaque codename is replaced by a real title!
+            // and never overwrite an installed Uplay/Steam launch_uri with an uninstalled cloud sync!
             conn.execute(
                 r#"
                 UPDATE games SET
                     title = CASE WHEN length(?2) > 0 THEN ?2 ELSE title END,
                     normalized_title = CASE WHEN length(?3) > 0 THEN ?3 ELSE normalized_title END,
-                    external_id = COALESCE(?4, external_id),
+                    external_id = CASE WHEN source = ?12 THEN COALESCE(?4, external_id) ELSE external_id END,
                     install_path = COALESCE(?5, install_path),
                     executable_path = COALESCE(?6, executable_path),
-                    launch_uri = COALESCE(?7, launch_uri),
+                    launch_uri = CASE WHEN ?8 = 1 OR launch_uri IS NULL THEN COALESCE(?7, launch_uri) ELSE launch_uri END,
                     is_installed = CASE WHEN ?8 = 1 THEN 1 ELSE is_installed END,
                     disk_size_bytes = COALESCE(?9, disk_size_bytes),
                     playtime_seconds = MAX(playtime_seconds, ?10),
@@ -166,6 +182,7 @@ impl Database {
                     input.disk_size_bytes,
                     input.playtime_seconds,
                     input.last_played_at,
+                    input.source,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -534,6 +551,66 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         Ok(cleaned)
+    }
+
+    /// Merges any uninstalled Epic/Steam duplicate with the exact same `normalized_title` into a newly
+    /// discovered installed Ubisoft Connect game (preserving favorite, playtime & artwork while eliminating duplicate cards).
+    pub fn merge_uninstalled_duplicate_into(
+        &self,
+        installed_id: &str,
+        normalized_title: &str,
+    ) -> Result<usize, String> {
+        if normalized_title.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, favorite, playtime_seconds, last_played_at FROM games WHERE id != ?1 AND is_installed = 0 AND normalized_title = ?2 AND source IN ('epic', 'steam')",
+            )
+            .map_err(|e| e.to_string())?;
+        let dups: Vec<(String, i64, i64, Option<String>)> = stmt
+            .query_map(params![installed_id, normalized_title], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut merged = 0usize;
+        for (dup_id, fav, pt, last_played) in dups {
+            let _ = conn.execute(
+                r#"
+                UPDATE games SET
+                    favorite = MAX(favorite, ?2),
+                    playtime_seconds = MAX(playtime_seconds, ?3),
+                    last_played_at = COALESCE(last_played_at, ?4)
+                WHERE id = ?1
+                "#,
+                params![installed_id, fav, pt, last_played],
+            );
+            // Copy over any existing artwork/summary/scores from the cloud duplicate if missing
+            let _ = conn.execute(
+                r#"
+                UPDATE game_metadata SET
+                    cover_url = COALESCE(cover_url, (SELECT cover_url FROM game_metadata WHERE game_id = ?2)),
+                    hero_url = COALESCE(hero_url, (SELECT hero_url FROM game_metadata WHERE game_id = ?2)),
+                    logo_url = COALESCE(logo_url, (SELECT logo_url FROM game_metadata WHERE game_id = ?2)),
+                    summary = COALESCE(summary, (SELECT summary FROM game_metadata WHERE game_id = ?2)),
+                    developer = COALESCE(developer, (SELECT developer FROM game_metadata WHERE game_id = ?2)),
+                    metacritic_score = COALESCE(metacritic_score, (SELECT metacritic_score FROM game_metadata WHERE game_id = ?2)),
+                    hltb_main_hours = COALESCE(hltb_main_hours, (SELECT hltb_main_hours FROM game_metadata WHERE game_id = ?2)),
+                    hltb_extra_hours = COALESCE(hltb_extra_hours, (SELECT hltb_extra_hours FROM game_metadata WHERE game_id = ?2)),
+                    hltb_completionist_hours = COALESCE(hltb_completionist_hours, (SELECT hltb_completionist_hours FROM game_metadata WHERE game_id = ?2))
+                WHERE game_id = ?1
+                "#,
+                params![installed_id, dup_id],
+            );
+            let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![dup_id]);
+            merged += 1;
+        }
+        Ok(merged)
     }
 
     pub fn update_disk_size(&self, game_id: &str, bytes: i64) -> Result<(), String> {

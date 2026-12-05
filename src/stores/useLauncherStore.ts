@@ -341,7 +341,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
       set({ games, candidates, lastScanSummary: summary, isScanning: false });
       get().showToast(
         "success",
-        `Tarama tamamlandı: Steam ${summary.steamFound}, Epic ${summary.epicFound}, GOG ${summary.gogFound}, Xbox ${summary.xboxFound}, Riot ${summary.riotFound}, 3. Parti Aday ${summary.thirdPartyCandidates}`
+        `Tarama tamamlandı: Steam ${summary.steamFound}, Epic ${summary.epicFound}, GOG ${summary.gogFound}, Xbox ${summary.xboxFound}, Riot ${summary.riotFound}, Ubisoft ${summary.ubisoftFound ?? 0}, 3. Parti Aday ${summary.thirdPartyCandidates}`
       );
       return summary;
     } catch (err) {
