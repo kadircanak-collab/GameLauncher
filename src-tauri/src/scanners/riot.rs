@@ -3,7 +3,7 @@ use crate::runtime::disk_size::compute_dir_size_bytes;
 use crate::scanners::DiscoveredGame;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,10 @@ struct RiotClientInstalls {
 /// Dedicated scanner for Riot Games titles (League of Legends, Teamfight Tactics, VALORANT,
 /// Legends of Runeterra, 2XKO) using C:\ProgramData\Riot Games\Metadata\*\*.product_settings.yaml.
 pub fn scan_riot_games() -> Vec<DiscoveredGame> {
+    scan_riot_games_with_cache(&HashMap::new())
+}
+
+pub fn scan_riot_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<DiscoveredGame> {
     let metadata_root = PathBuf::from(r"C:\ProgramData\Riot Games\Metadata");
     if !metadata_root.is_dir() {
         return Vec::new();
@@ -66,7 +70,14 @@ pub fn scan_riot_games() -> Vec<DiscoveredGame> {
             format!("riotclient://{product_key}/{patchline}?exe={}", urlencoding::encode(rc))
         });
 
-        let disk_size = compute_dir_size_bytes(&install_path) as i64;
+        let cache_key = install_path
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
+        let disk_size = known_sizes
+            .get(&cache_key)
+            .copied()
+            .unwrap_or_else(|| compute_dir_size_bytes(&install_path) as i64);
 
         results.push(DiscoveredGame {
             input: NewGameInput {

@@ -7,15 +7,43 @@ use crate::db::Database;
 use reqwest::Client;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+const MAX_CACHED_IMAGE_BYTES: usize = 3_500_000;
+
+/// Single shared HTTP client across all metadata enrichment requests (prevents
+/// allocating a new rustls root cert store & connection pool per game!).
+fn shared_http_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .timeout(std::time::Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = CLIENT.set(built);
+    CLIENT
+        .get()
+        .ok_or_else(|| "HTTP istemcisi başlatılamadı".to_string())
+}
 
 /// Enriches a single game with Cover Art, Splash Art (Hero), Logo,
 /// Metacritic score, description/genres, and HowLongToBeat (Main, Extra, 100%) hours.
 pub async fn enrich_game(db: &Database, game: &GameRecord) -> Result<GameRecord, String> {
-    let client = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    enrich_game_with_options(db, game, true).await
+}
+
+/// Enriches a game, optionally skipping local disk download of heavy Hero/Logo banners
+/// for uninstalled cloud games during batch enrichment (downloaded on-demand when opened).
+pub async fn enrich_game_with_options(
+    db: &Database,
+    game: &GameRecord,
+    cache_heavy_artwork: bool,
+) -> Result<GameRecord, String> {
+    let client = shared_http_client()?;
 
     let steam_appid = if game.source == "steam" {
         game.external_id.as_deref()
@@ -25,9 +53,9 @@ pub async fn enrich_game(db: &Database, game: &GameRecord) -> Result<GameRecord,
 
     // Fetch SteamGridDB, Metacritic/Store/IGDB, and HowLongToBeat concurrently
     let (sgdb_res, mc_res, hltb_res) = tokio::join!(
-        steamgriddb::fetch_steamgriddb_assets(&client, &game.title, steam_appid),
-        metacritic::fetch_metacritic_and_details(&client, &game.title, steam_appid),
-        hltb::fetch_hltb_hours(&client, &game.title)
+        steamgriddb::fetch_steamgriddb_assets(client, &game.title, steam_appid),
+        metacritic::fetch_metacritic_and_details(client, &game.title, steam_appid),
+        hltb::fetch_hltb_hours(client, &game.title)
     );
 
     let mut merged = GameMetadata::default();
@@ -66,19 +94,21 @@ pub async fn enrich_game(db: &Database, game: &GameRecord) -> Result<GameRecord,
         merged.hltb_completionist_hours = h.completionist_hours;
     }
 
-    // Cache cover, hero, and logo locally for instant offline startup
+    // Cache cover locally (and hero/logo for installed or explicitly opened games)
     let effective_cover = merged.cover_url.clone().or_else(|| game.metadata.cover_url.clone());
     let effective_hero = merged.hero_url.clone().or_else(|| game.metadata.hero_url.clone());
     let effective_logo = merged.logo_url.clone().or_else(|| game.metadata.logo_url.clone());
 
     if let Some(ref url) = effective_cover {
-        merged.cover_local_path = download_to_cache(&client, &db.cache_dir, &game.id, "cover", url).await;
+        merged.cover_local_path = download_to_cache(client, &db.cache_dir, &game.id, "cover", url).await;
     }
-    if let Some(ref url) = effective_hero {
-        merged.hero_local_path = download_to_cache(&client, &db.cache_dir, &game.id, "hero", url).await;
-    }
-    if let Some(ref url) = effective_logo {
-        merged.logo_local_path = download_to_cache(&client, &db.cache_dir, &game.id, "logo", url).await;
+    if cache_heavy_artwork {
+        if let Some(ref url) = effective_hero {
+            merged.hero_local_path = download_to_cache(client, &db.cache_dir, &game.id, "hero", url).await;
+        }
+        if let Some(ref url) = effective_logo {
+            merged.logo_local_path = download_to_cache(client, &db.cache_dir, &game.id, "logo", url).await;
+        }
     }
 
     db.upsert_metadata(&game.id, &merged)?;
@@ -111,8 +141,13 @@ async fn download_to_cache(
     if !resp.status().is_success() {
         return None;
     }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_CACHED_IMAGE_BYTES {
+            return None;
+        }
+    }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 512 {
+    if bytes.len() < 512 || bytes.len() > MAX_CACHED_IMAGE_BYTES {
         return None;
     }
 

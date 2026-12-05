@@ -385,6 +385,92 @@ impl Database {
         Ok(())
     }
 
+    /// Saves initial artwork URLs discovered by local/cloud scanners WITHOUT setting `updated_at`,
+    /// so one-time HLTB / Metacritic / SteamGridDB enrichment still runs once for brand-new games.
+    pub fn upsert_initial_metadata(&self, game_id: &str, meta: &GameMetadata) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let genres_json = serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".into());
+
+        conn.execute(
+            "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+            params![game_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            r#"
+            UPDATE game_metadata SET
+                cover_url = COALESCE(cover_url, ?2),
+                hero_url = COALESCE(hero_url, ?3),
+                logo_url = COALESCE(logo_url, ?4),
+                summary = COALESCE(summary, ?5),
+                genres_json = CASE WHEN genres_json = '[]' AND ?6 != '[]' THEN ?6 ELSE genres_json END,
+                release_date = COALESCE(release_date, ?7),
+                developer = COALESCE(developer, ?8),
+                estimated_size_bytes = COALESCE(estimated_size_bytes, ?9)
+            WHERE game_id = ?1
+            "#,
+            params![
+                game_id,
+                meta.cover_url,
+                meta.hero_url,
+                meta.logo_url,
+                meta.summary,
+                genres_json,
+                meta.release_date,
+                meta.developer,
+                meta.estimated_size_bytes,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    /// Returns a map of lowercase `install_path -> disk_size_bytes` for already-cached games,
+    /// so incremental manifest checks never re-walk huge game folders on startup.
+    pub fn known_installed_size_map(&self) -> Result<std::collections::HashMap<String, i64>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT install_path, disk_size_bytes FROM games WHERE install_path IS NOT NULL AND disk_size_bytes IS NOT NULL AND disk_size_bytes > 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut map = std::collections::HashMap::new();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let key = row.0.trim_end_matches(['\\', '/']).to_lowercase();
+            map.insert(key, row.1);
+        }
+        Ok(map)
+    }
+
+    /// Checks installed games whose `install_path` no longer exists on disk and flips `is_installed = 0`.
+    pub fn mark_removed_installs_offline(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, install_path FROM games WHERE is_installed = 1 AND install_path IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut flipped = 0usize;
+        for (id, path) in candidates {
+            if !path.is_empty() && !std::path::Path::new(&path).exists() {
+                conn.execute("UPDATE games SET is_installed = 0 WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                flipped += 1;
+            }
+        }
+        Ok(flipped)
+    }
+
     pub fn update_disk_size(&self, game_id: &str, bytes: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
         conn.execute(

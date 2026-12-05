@@ -3,7 +3,7 @@ use crate::runtime::disk_size::compute_dir_size_bytes;
 use crate::scanners::generic::list_available_drives;
 use crate::scanners::DiscoveredGame;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 /// Reads MicrosoftGame.config and AppxManifest.xml to extract the exact official display name
 /// and launch executable (never misnaming games as "Content").
 pub fn scan_xbox_games() -> Vec<DiscoveredGame> {
+    scan_xbox_games_with_cache(&HashMap::new())
+}
+
+pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<DiscoveredGame> {
     let mut results = Vec::new();
     let mut seen_paths = HashSet::new();
 
@@ -81,11 +85,15 @@ pub fn scan_xbox_games() -> Vec<DiscoveredGame> {
             };
 
             let canonical = game_root.to_string_lossy().to_lowercase();
+            let cache_key = canonical.trim_end_matches(['\\', '/']).to_string();
             if !seen_paths.insert(canonical) {
                 continue;
             }
 
-            let disk_size = compute_dir_size_bytes(&game_root) as i64;
+            let disk_size = known_sizes
+                .get(&cache_key)
+                .copied()
+                .unwrap_or_else(|| compute_dir_size_bytes(&game_root) as i64);
 
             results.push(DiscoveredGame {
                 input: NewGameInput {

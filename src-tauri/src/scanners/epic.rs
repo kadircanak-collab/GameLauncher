@@ -5,7 +5,7 @@ use crate::scanners::generic::{
 };
 use crate::scanners::DiscoveredGame;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,10 @@ struct EgStoreMancpn {
 }
 
 pub fn scan_epic_games() -> Vec<DiscoveredGame> {
+    scan_epic_games_with_cache(&HashMap::new())
+}
+
+pub fn scan_epic_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<DiscoveredGame> {
     let mut seen_ids = HashSet::new();
     let mut seen_paths = HashSet::new();
     let mut results = Vec::new();
@@ -146,13 +150,17 @@ pub fn scan_epic_games() -> Vec<DiscoveredGame> {
             if !seen_ids.insert(ext_id.clone()) {
                 continue;
             }
+            let cached_key = norm_path.trim_end_matches(['\\', '/']).to_string();
             seen_paths.insert(norm_path);
 
             let title = read_launcher_config_name(&game_dir)
                 .unwrap_or_else(|| clean_folder_title(folder_name));
             let exe_path = find_primary_executable_deep(&game_dir)
                 .map(|p| p.to_string_lossy().to_string());
-            let disk_size = compute_dir_size_bytes(&game_dir) as i64;
+            let disk_size = known_sizes
+                .get(&cached_key)
+                .copied()
+                .unwrap_or_else(|| compute_dir_size_bytes(&game_dir) as i64);
 
             let launch_uri = match mancpn {
                 Some(EgStoreMancpn {

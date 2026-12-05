@@ -5,7 +5,7 @@ pub mod riot;
 pub mod steam;
 pub mod xbox;
 
-use crate::db::models::{GameMetadata, NewGameInput, ScanSummary};
+use crate::db::models::{GameMetadata, NewGameInput, QuickSyncResult, ScanSummary};
 use crate::db::Database;
 use std::collections::HashSet;
 
@@ -15,6 +15,59 @@ pub struct DiscoveredGame {
     pub initial_metadata: Option<GameMetadata>,
 }
 
+/// Ultra-fast incremental manifest sync for app startup (< 50 ms):
+/// - Reads ONLY platform manifests/configs (Steam `.acf`, Epic `.item`/`.egstore`, GOG, Xbox, Riot).
+/// - Reuses cached disk sizes from SQLite so it never re-walks huge game folders.
+/// - Skips deep 3rd-party `WalkDir` scanning completely (reserved for manual Tarama Merkezi scan).
+/// - Inserts ONLY brand-new games and marks uninstalled folders offline cleanly.
+pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, String> {
+    let known_sizes = db.known_installed_size_map().unwrap_or_default();
+
+    let steam_games = steam::scan_steam_games();
+    let epic_games = epic::scan_epic_games_with_cache(&known_sizes);
+    let gog_games = gog::scan_gog_games();
+    let xbox_games = xbox::scan_xbox_games_with_cache(&known_sizes);
+    let riot_games = riot::scan_riot_games_with_cache(&known_sizes);
+
+    let mut new_game_ids = Vec::new();
+
+    for discovered in steam_games
+        .into_iter()
+        .chain(epic_games.into_iter())
+        .chain(gog_games.into_iter())
+        .chain(xbox_games.into_iter())
+        .chain(riot_games.into_iter())
+    {
+        if db.is_game_dismissed(&discovered.input).unwrap_or(false) {
+            continue;
+        }
+
+        let (game_id, was_inserted) = db.upsert_game(&discovered.input)?;
+        if was_inserted {
+            if let Some(ref install_path) = discovered.input.install_path {
+                let _ = db.cleanup_misnamed_custom_under_path(install_path);
+            }
+            if let Some(meta) = discovered.initial_metadata {
+                let _ = db.upsert_initial_metadata(&game_id, &meta);
+            }
+            new_game_ids.push(game_id);
+        } else if let Some(meta) = discovered.initial_metadata {
+            // Seed missing cover/hero URLs without touching `updated_at`
+            let _ = db.upsert_initial_metadata(&game_id, &meta);
+        }
+    }
+
+    let uninstalled_count = db.mark_removed_installs_offline().unwrap_or(0);
+    let total_games = db.list_games(false)?.len();
+
+    Ok(QuickSyncResult {
+        added_count: new_game_ids.len(),
+        uninstalled_count,
+        total_games,
+        new_game_ids,
+    })
+}
+
 /// Runs all local scanners (Steam, Epic, GOG, Xbox/Microsoft Store, Riot Games,
 /// and optional full-PC deep 3rd-party scan).
 pub fn run_full_local_scan(
@@ -22,11 +75,13 @@ pub fn run_full_local_scan(
     include_third_party: bool,
     selected_drives: Option<Vec<String>>,
 ) -> Result<ScanSummary, String> {
+    let known_sizes = db.known_installed_size_map().unwrap_or_default();
+
     let steam_games = steam::scan_steam_games();
-    let epic_games = epic::scan_epic_games();
+    let epic_games = epic::scan_epic_games_with_cache(&known_sizes);
     let gog_games = gog::scan_gog_games();
-    let xbox_games = xbox::scan_xbox_games();
-    let riot_games = riot::scan_riot_games();
+    let xbox_games = xbox::scan_xbox_games_with_cache(&known_sizes);
+    let riot_games = riot::scan_riot_games_with_cache(&known_sizes);
 
     let steam_found = steam_games.len();
     let epic_found = epic_games.len();
@@ -53,9 +108,11 @@ pub fn run_full_local_scan(
 
         let (game_id, _) = db.upsert_game(&discovered.input)?;
         if let Some(meta) = discovered.initial_metadata {
-            let _ = db.upsert_metadata(&game_id, &meta);
+            let _ = db.upsert_initial_metadata(&game_id, &meta);
         }
     }
+
+    let _ = db.mark_removed_installs_offline();
 
     let known_paths: HashSet<String> = db
         .known_install_paths()?

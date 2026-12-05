@@ -116,17 +116,28 @@
 }
 
 .animate-card-in {
-  animation: cardIn 380ms var(--ease-spring) backwards;
-  will-change: transform, opacity;
+  animation: cardIn 280ms var(--ease-spring) backwards;
 }
 
 .animate-view-in {
-  animation: viewIn 300ms var(--ease-spring) both;
+  animation: viewIn 240ms var(--ease-spring) both;
 }
 
 .animate-backdrop-fade {
-  animation: backdropCrossfade 520ms var(--ease-spring) both;
-  will-change: transform, opacity;
+  animation: backdropCrossfade 360ms var(--ease-spring) both;
+}
+
+/* Skips layout, paint, and image decoding for offscreen cards & rows (huge WebView2 RAM savings) */
+.card-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: 165px 248px;
+  contain: layout style paint;
+}
+
+.sidebar-row-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: 210px 30px;
+  contain: layout style paint;
 }
 
 .animate-modal-in {

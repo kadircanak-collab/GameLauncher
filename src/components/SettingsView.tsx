@@ -569,7 +569,7 @@ export function SettingsView() {
               <Download className="w-4 h-4 text-[#3898db]" />
               <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
               <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
-                v{updateInfo?.currentVersion ?? "0.1.3"}
+                v{updateInfo?.currentVersion ?? "0.2.0"}
               </span>
               {updateInfo?.updateAvailable && (
                 <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">

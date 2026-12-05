@@ -3,6 +3,7 @@ import type {
   ConnectedAccount,
   GameRecord,
   PlaySession,
+  QuickSyncResult,
   RunningGameStatus,
   ScanCandidate,
   ScanSummary,
@@ -37,6 +38,8 @@ export const api = {
   scanLocalGames: (includeThirdParty: boolean, selectedDrives?: string[]) =>
     invoke<ScanSummary>("scan_local_games", { includeThirdParty, selectedDrives }),
 
+  quickSyncNewGames: () => invoke<QuickSyncResult>("quick_sync_new_games"),
+
   listScanCandidates: (statusFilter?: string) =>
     invoke<ScanCandidate[]>("list_scan_candidates", { statusFilter }),
 
@@ -65,8 +68,12 @@ export const api = {
   enrichGameMetadata: (gameId: string) =>
     invoke<GameRecord>("enrich_game_metadata", { gameId }),
 
-  enrichMissingMetadata: (limit = 50, forceArtwork = false) =>
-    invoke<number>("enrich_missing_metadata", { limit, forceArtwork }),
+  enrichMissingMetadata: (limit = 20, forceArtwork = false, onlyIds?: string[]) =>
+    invoke<number>("enrich_missing_metadata", {
+      limit,
+      forceArtwork,
+      onlyIds: onlyIds ?? null,
+    }),
 
   getSecretStatus: () => invoke<SecretStatus>("get_secret_status"),
 

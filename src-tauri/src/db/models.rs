@@ -133,6 +133,15 @@ pub struct ScanSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickSyncResult {
+    pub added_count: usize,
+    pub uninstalled_count: usize,
+    pub total_games: usize,
+    pub new_game_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncSummary {
     pub provider: String,
     pub games_fetched: usize,

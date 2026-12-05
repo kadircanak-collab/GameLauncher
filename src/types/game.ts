@@ -102,6 +102,13 @@ export interface ScanSummary {
   drivesScanned: string[];
 }
 
+export interface QuickSyncResult {
+  addedCount: number;
+  uninstalledCount: number;
+  totalGames: number;
+  newGameIds: string[];
+}
+
 export interface SyncSummary {
   provider: string;
   gamesFetched: number;

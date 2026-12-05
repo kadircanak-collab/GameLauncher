@@ -181,6 +181,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   bootstrap: async () => {
     set({ isLoading: true });
     try {
+      // 1. Instant startup directly from local SQLite cache (0 disk walks, 0 network calls!)
       const [games, candidates, accounts, secretStatus, drives, runningGame, dismissedCount] =
         await Promise.all([
           api.listGames(false),
@@ -202,59 +203,73 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         isLoading: false,
       });
 
-      // Silent background update check via GitHub Releases
-      get().checkForUpdates(true).catch(() => {});
+      // 2. Quiet, lightweight incremental check after UI settles:
+      //    - NEVER runs heavy full-PC 3rd-party WalkDir scan on startup
+      //    - ONLY adds brand-new games discovered in Steam/Epic/GOG/Xbox/Riot manifests
+      //    - ONLY enriches games that have NEVER been cached (`updatedAt === null`)
+      window.setTimeout(() => {
+        (async () => {
+          // Silent background update check via GitHub Releases
+          get().checkForUpdates(true).catch(() => {});
 
-      // Automatic background local scan + auto-repair legacy Epic hex-IDs + automatic metadata enrichment
-      (async () => {
-        try {
-          // If Epic is connected and any Epic entry has an opaque hex-hash title or missing cover,
-          // automatically re-sync via Epic's Catalog Bulk API to resolve real titles & official covers!
-          const hasStaleEpic =
-            secretStatus.epicConnected &&
-            games.some(
-              (g) =>
-                g.source === "epic" &&
-                !g.isInstalled &&
-                (/^[0-9a-f]{24,}$/i.test(g.title.trim()) || !g.metadata.coverUrl)
-            );
-          if (hasStaleEpic) {
-            set({ isScanning: true });
-            await api.connectSyncEpic();
-            const syncedGames = await api.listGames(false);
-            set({ games: syncedGames, isScanning: false });
+          try {
+            // Auto-repair legacy Epic hex-ID entries once if still present
+            const hasStaleEpic =
+              secretStatus.epicConnected &&
+              games.some(
+                (g) =>
+                  g.source === "epic" &&
+                  !g.isInstalled &&
+                  /^[0-9a-f]{24,}$/i.test(g.title.trim())
+              );
+            if (hasStaleEpic) {
+              await api.connectSyncEpic();
+              const syncedGames = await api.listGames(false);
+              set({ games: syncedGames });
+            }
+          } catch {
+            // ignore offline errors
           }
-        } catch {
-          set({ isScanning: false });
-        }
 
-        try {
-          set({ isScanning: true });
-          const summary = await api.scanLocalGames(true);
-          const [freshGames, freshCandidates] = await Promise.all([
-            api.listGames(false),
-            api.listScanCandidates("pending"),
-          ]);
-          set({
-            games: freshGames,
-            candidates: freshCandidates,
-            lastScanSummary: summary,
-            isScanning: false,
-          });
-        } catch {
-          set({ isScanning: false });
-        }
+          let newlyAddedIds: string[] = [];
+          try {
+            const delta = await api.quickSyncNewGames();
+            newlyAddedIds = delta.newGameIds;
+            if (delta.addedCount > 0 || delta.uninstalledCount > 0) {
+              const freshGames = await api.listGames(false);
+              set({ games: freshGames });
+              if (delta.addedCount > 0) {
+                get().showToast(
+                  "info",
+                  `${delta.addedCount} yeni oyun önbelleğe eklendi.`
+                );
+              }
+            }
+          } catch {
+            // ignore delta errors
+          }
 
-        try {
-          set({ isEnriching: true });
-          await api.enrichMissingMetadata(60, false);
-          await get().refreshGames();
-        } catch {
-          // ignore background errors
-        } finally {
-          set({ isEnriching: false });
-        }
-      })();
+          // Enrich ONLY brand-new / uncached games (never re-fetch already-cached titles!)
+          try {
+            const currentGames = get().games;
+            const uncachedNewOrInstalled = currentGames.filter(
+              (g) =>
+                newlyAddedIds.includes(g.id) ||
+                (g.isInstalled && !g.metadata.updatedAt)
+            );
+            if (uncachedNewOrInstalled.length > 0) {
+              set({ isEnriching: true });
+              const idsToEnrich = uncachedNewOrInstalled.slice(0, 12).map((g) => g.id);
+              await api.enrichMissingMetadata(idsToEnrich.length, false, idsToEnrich);
+              await get().refreshGames();
+            }
+          } catch {
+            // ignore background errors
+          } finally {
+            set({ isEnriching: false });
+          }
+        })();
+      }, 1200);
     } catch (err) {
       set({ isLoading: false });
       get().showToast("error", `Başlatma hatası: ${String(err)}`);

@@ -1,4 +1,6 @@
 import {
+  Clock,
+  Cloud,
   CloudDownload,
   Compass,
   FolderOpen,
@@ -9,11 +11,12 @@ import {
   Settings,
   Square,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   formatBytes,
   formatHltbHours,
   formatPlaytime,
+  formatRelativeDate,
   resolveImageSrc,
   sourceBadgeClass,
   sourceLabel,
@@ -22,6 +25,8 @@ import { api } from "../lib/tauri";
 import { useLauncherStore } from "../stores/useLauncherStore";
 import type { GameRecord } from "../types/game";
 import { GameCard } from "./GameCard";
+
+const GRID_BATCH_SIZE = 30;
 
 function FeaturedHeroBanner({ game }: { game: GameRecord }) {
   const {
@@ -34,8 +39,12 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
 
   const [heroStage, setHeroStage] = useState<0 | 1 | 2 | 3 | 4>(0);
   const [logoStage, setLogoStage] = useState<0 | 1 | 2>(0);
-  const [previousHero, setPreviousHero] = useState<{ src: string; blurred: boolean } | null>(null);
-  const [displayedHero, setDisplayedHero] = useState<{ src: string; blurred: boolean } | null>(null);
+  const [previousHero, setPreviousHero] = useState<{ src: string; isCoverFallback: boolean } | null>(
+    null
+  );
+  const [displayedHero, setDisplayedHero] = useState<{ src: string; isCoverFallback: boolean } | null>(
+    null
+  );
 
   const isRunning = runningGame?.gameId === game.id;
 
@@ -55,17 +64,17 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
   const candidateHero = useMemo(() => {
     if (heroStage === 0) {
       const src = resolveImageSrc(game.metadata.heroLocalPath, game.metadata.heroUrl);
-      if (src) return { src, blurred: false };
+      if (src) return { src, isCoverFallback: false };
     }
     if (heroStage <= 1 && game.metadata.heroUrl) {
-      return { src: game.metadata.heroUrl, blurred: false };
+      return { src: game.metadata.heroUrl, isCoverFallback: false };
     }
     if (heroStage <= 2) {
       const src = resolveImageSrc(game.metadata.coverLocalPath, game.metadata.coverUrl);
-      if (src) return { src, blurred: true };
+      if (src) return { src, isCoverFallback: true };
     }
     if (heroStage <= 3 && game.metadata.coverUrl) {
-      return { src: game.metadata.coverUrl, blurred: true };
+      return { src: game.metadata.coverUrl, isCoverFallback: true };
     }
     return null;
   }, [
@@ -76,6 +85,7 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
     game.metadata.coverUrl,
   ]);
 
+  // Crossfade hero cleanly AND release previousHero from DOM after 400ms to free GPU bitmap memory!
   useEffect(() => {
     if (candidateHero?.src !== displayedHero?.src) {
       if (displayedHero) {
@@ -84,6 +94,12 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
       setDisplayedHero(candidateHero);
     }
   }, [candidateHero, displayedHero]);
+
+  useEffect(() => {
+    if (!previousHero) return;
+    const timer = window.setTimeout(() => setPreviousHero(null), 400);
+    return () => window.clearTimeout(timer);
+  }, [previousHero]);
 
   const logoSrc = useMemo(() => {
     if (logoStage === 0) {
@@ -121,56 +137,57 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
           : "text-[#ff7070]";
 
   return (
-    <section className="relative w-full h-[276px] sm:h-[296px] overflow-hidden bg-[#131920] shrink-0">
-      {/* Previous backdrop underneath for flicker-free crossfade */}
+    <section className="relative w-full h-[248px] sm:h-[264px] overflow-hidden bg-[#131920] shrink-0">
+      {/* Temporary crossfade layer (automatically unmounted after 400ms) */}
       {previousHero && (
         <img
           src={previousHero.src}
           alt=""
           aria-hidden="true"
+          decoding="async"
           className={`absolute inset-0 w-full h-full object-cover object-center ${
-            previousHero.blurred ? "blur-md scale-110 opacity-40" : "opacity-65"
+            previousHero.isCoverFallback ? "opacity-30" : "opacity-60"
           }`}
         />
       )}
 
-      {/* Active crossfading splash art */}
+      {/* Active Splash Art (no heavy CSS blur-md GPU filter) */}
       {displayedHero ? (
         <img
           key={displayedHero.src}
           src={displayedHero.src}
           alt={game.title}
+          decoding="async"
           onError={() =>
             setHeroStage((s) => (s < 4 ? ((s + 1) as 0 | 1 | 2 | 3 | 4) : 4))
           }
           className={`absolute inset-0 w-full h-full object-cover object-center animate-backdrop-fade ${
-            displayedHero.blurred ? "blur-md scale-110 opacity-45" : "opacity-75"
+            displayedHero.isCoverFallback ? "opacity-35" : "opacity-75"
           }`}
         />
       ) : (
         <div className="absolute inset-0 bg-gradient-to-br from-[#1b2938] via-[#131c26] to-[#0f1419]" />
       )}
 
-      {/* Calm Steam Deep Dusk Gradients fading seamlessly into #0f1419 */}
+      {/* Steam Deep Dusk Gradients fading seamlessly into #0f1419 */}
       <div className="absolute inset-0 bg-gradient-to-t from-[#0f1419] via-[#0f1419]/60 to-[#0f1419]/20" />
-      <div className="absolute inset-0 bg-gradient-to-r from-[#0f1419]/85 via-[#0f1419]/35 to-transparent" />
+      <div className="absolute inset-0 bg-gradient-to-r from-[#0f1419]/88 via-[#0f1419]/35 to-transparent" />
 
       {/* Hero Foreground Content */}
-      <div className="relative z-10 h-full px-6 pb-5 pt-6 flex flex-col justify-end">
-        {/* Subtle platform & install badges */}
+      <div className="relative z-10 h-full px-6 pb-5 pt-5 flex flex-col justify-end">
         <div className="flex items-center gap-2 mb-2">
           <span
-            className={`px-2 py-0.5 text-[10.5px] font-semibold rounded border backdrop-blur-sm ${sourceBadgeClass(
+            className={`px-2 py-0.5 text-[10.5px] font-semibold rounded border bg-[#0f151d]/90 ${sourceBadgeClass(
               game.source
             )}`}
           >
             {sourceLabel(game.source)}
           </span>
           <span
-            className={`px-2 py-0.5 text-[10.5px] font-medium rounded border backdrop-blur-sm ${
+            className={`px-2 py-0.5 text-[10.5px] font-medium rounded border ${
               game.isInstalled
-                ? "bg-[#172029]/80 text-[#9de66a] border-[#2d4a26]"
-                : "bg-[#172029]/80 text-[#8ea3b8] border-[#232f3d]"
+                ? "bg-[#142218]/90 text-[#9de66a] border-[#2d4a26]"
+                : "bg-[#172029]/90 text-[#8ea3b8] border-[#232f3d]"
             }`}
           >
             {game.isInstalled ? "Yüklü" : "Bulut Kütüphanesi"}
@@ -178,16 +195,17 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
         </div>
 
         {/* Game Logo or Crisp Title */}
-        <div className="mb-4 min-h-[40px] flex items-end">
+        <div className="mb-3.5 min-h-[38px] flex items-end">
           {logoSrc ? (
             <img
               key={logoSrc}
               src={logoSrc}
               alt={game.title}
+              decoding="async"
               onError={() =>
                 setLogoStage((s) => (s < 2 ? ((s + 1) as 0 | 1 | 2) : 2))
               }
-              className="max-h-14 max-w-sm object-contain drop-shadow-[0_4px_14px_rgba(0,0,0,0.85)]"
+              className="max-h-14 max-w-sm object-contain drop-shadow-[0_4px_12px_rgba(0,0,0,0.85)]"
             />
           ) : (
             <h1 className="text-2xl sm:text-3xl font-bold text-[#e6edf5] tracking-tight drop-shadow-[0_2px_10px_rgba(0,0,0,0.65)] truncate">
@@ -196,15 +214,14 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
           )}
         </div>
 
-        {/* Action Buttons + Calm Inline Stat Chips Row */}
+        {/* Action Buttons + Steam Inline Stat Strip */}
         <div className="flex flex-wrap items-center justify-between gap-4">
-          {/* Left: Primary Play + Detaylar + Folder */}
           <div className="flex items-center gap-2.5">
             {isRunning ? (
               <button
                 data-sound="remove"
                 onClick={() => stopTracking()}
-                className="h-10 px-6 rounded-md bg-rose-600/90 hover:bg-rose-500 text-white font-bold text-sm tracking-wide flex items-center gap-2 transition-all active:scale-[0.98] cursor-pointer"
+                className="h-9 px-6 rounded-[5px] bg-rose-600/90 hover:bg-rose-500 text-white font-bold text-xs tracking-wide flex items-center gap-2 transition-colors active:scale-[0.98] cursor-pointer"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
                 DURDUR
@@ -213,17 +230,17 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
               <button
                 data-sound="launch"
                 onClick={() => launchGame(game.id)}
-                className="h-10 px-8 rounded-md steam-play-btn text-white font-bold text-sm tracking-wide flex items-center gap-2 active:scale-[0.98] cursor-pointer"
+                className="h-9 px-7 rounded-[5px] steam-play-btn text-white font-bold text-xs tracking-wide flex items-center gap-2 active:scale-[0.98] cursor-pointer"
               >
-                <Play className="w-4 h-4 fill-current" />
+                <Play className="w-3.5 h-3.5 fill-current" />
                 OYNA
               </button>
             ) : (
               <button
                 onClick={handleStoreAction}
-                className="h-10 px-6 rounded-md steam-install-btn text-white font-semibold text-sm tracking-wide flex items-center gap-2 active:scale-[0.98] cursor-pointer"
+                className="h-9 px-5 rounded-[5px] steam-install-btn text-white font-semibold text-xs tracking-wide flex items-center gap-2 active:scale-[0.98] cursor-pointer"
               >
-                <CloudDownload className="w-4 h-4" />
+                <CloudDownload className="w-3.5 h-3.5" />
                 YÜKLE / AÇ
               </button>
             )}
@@ -231,7 +248,7 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
             <button
               onClick={() => selectGame(game.id)}
               title="Oyun detaylarını görüntüle"
-              className="h-10 px-3.5 rounded-md bg-[#172029]/90 hover:bg-[#1f2b37] border border-[#232f3d] hover:border-[#324357] text-xs font-medium text-[#d4e0ec] hover:text-[#e6edf5] backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-[0.98] cursor-pointer"
+              className="h-9 px-3.5 rounded-[5px] bg-[#172029]/95 hover:bg-[#1f2b37] border border-[#263445] text-xs font-medium text-[#d4e0ec] hover:text-[#e6edf5] flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Info className="w-3.5 h-3.5 text-[#3898db]" />
               Detaylar
@@ -241,17 +258,16 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
               <button
                 onClick={handleOpenFolder}
                 title="Kurulum klasörünü aç"
-                className="h-10 w-10 rounded-md bg-[#172029]/90 hover:bg-[#1f2b37] border border-[#232f3d] hover:border-[#324357] text-[#8ea3b8] hover:text-[#e6edf5] backdrop-blur-sm flex items-center justify-center transition-all active:scale-[0.96] cursor-pointer"
+                className="h-9 w-9 rounded-[5px] bg-[#172029]/95 hover:bg-[#1f2b37] border border-[#263445] text-[#8ea3b8] hover:text-[#e6edf5] flex items-center justify-center transition-colors cursor-pointer"
               >
                 <FolderOpen className="w-4 h-4" />
               </button>
             )}
           </div>
 
-          {/* Right: 4 Calm Inline Stat Chips matching Option C Mockup */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="bg-[#172029]/90 border border-[#232f3d] rounded-md px-3.5 py-1.5 backdrop-blur-sm min-w-[88px]">
-              <div className="text-[10.5px] text-[#5f7489] leading-tight">
+            <div className="bg-[#151e27]/95 border border-[#233140] rounded-[5px] px-3 py-1.5 min-w-[84px]">
+              <div className="text-[10px] text-[#687e94] leading-tight">
                 {game.isInstalled ? "Boyut" : "Gereken Alan"}
               </div>
               <div className="text-xs font-semibold text-[#e6edf5] mt-0.5 leading-tight">
@@ -263,22 +279,22 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
               </div>
             </div>
 
-            <div className="bg-[#172029]/90 border border-[#232f3d] rounded-md px-3.5 py-1.5 backdrop-blur-sm min-w-[78px]">
-              <div className="text-[10.5px] text-[#5f7489] leading-tight">Süre</div>
+            <div className="bg-[#151e27]/95 border border-[#233140] rounded-[5px] px-3 py-1.5 min-w-[74px]">
+              <div className="text-[10px] text-[#687e94] leading-tight">Süre</div>
               <div className="text-xs font-semibold text-[#e6edf5] mt-0.5 leading-tight">
                 {game.playtimeSeconds > 0 ? formatPlaytime(game.playtimeSeconds) : "—"}
               </div>
             </div>
 
-            <div className="bg-[#172029]/90 border border-[#232f3d] rounded-md px-3.5 py-1.5 backdrop-blur-sm min-w-[78px]">
-              <div className="text-[10.5px] text-[#5f7489] leading-tight">Metacritic</div>
+            <div className="bg-[#151e27]/95 border border-[#233140] rounded-[5px] px-3 py-1.5 min-w-[74px]">
+              <div className="text-[10px] text-[#687e94] leading-tight">Metacritic</div>
               <div className={`text-xs font-semibold mt-0.5 leading-tight ${metacriticColor}`}>
                 {game.metadata.metacriticScore ?? "—"}
               </div>
             </div>
 
-            <div className="bg-[#172029]/90 border border-[#232f3d] rounded-md px-3.5 py-1.5 backdrop-blur-sm min-w-[92px]">
-              <div className="text-[10.5px] text-[#5f7489] leading-tight">HLTB %100</div>
+            <div className="bg-[#151e27]/95 border border-[#233140] rounded-[5px] px-3 py-1.5 min-w-[86px]">
+              <div className="text-[10px] text-[#687e94] leading-tight">HLTB %100</div>
               <div className="text-xs font-semibold text-[#e6edf5] mt-0.5 leading-tight">
                 {formatHltbHours(game.metadata.hltbCompletionistHours)}
               </div>
@@ -301,20 +317,27 @@ export function GameGrid() {
     sortBy,
     selectGame,
     deleteGame,
+    launchGame,
     setActiveTab,
     runScan,
     isScanning,
   } = useLauncherStore();
 
-  // Gentle debounce on hover preview so fast mouse sweeps never cause jarring banner jumps
   const [debouncedHoverId, setDebouncedHoverId] = useState<string | null>(hoveredGameId);
+  const [visibleCloudCount, setVisibleCloudCount] = useState<number>(GRID_BATCH_SIZE);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedHoverId(hoveredGameId);
-    }, 90);
+    }, 110);
     return () => window.clearTimeout(timer);
   }, [hoveredGameId]);
+
+  // Reset progressive batch window whenever filters/sorting change
+  useEffect(() => {
+    setVisibleCloudCount(GRID_BATCH_SIZE);
+  }, [searchQuery, installFilter, sourceFilter, sortBy]);
 
   const filteredAndSorted = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -346,6 +369,55 @@ export function GameGrid() {
     });
   }, [games, searchQuery, installFilter, sourceFilter, sortBy]);
 
+  // Steam Library Home shelves when browsing normally (no active search & "all" filter)
+  const isSteamShelfMode =
+    !searchQuery.trim() && installFilter === "all" && sourceFilter === "all";
+
+  const recentGames = useMemo(() => {
+    if (!isSteamShelfMode) return [];
+    return [...games]
+      .filter((g) => g.lastPlayedAt)
+      .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""))
+      .slice(0, 6);
+  }, [games, isSteamShelfMode]);
+
+  const installedShelf = useMemo(
+    () => (isSteamShelfMode ? filteredAndSorted.filter((g) => g.isInstalled) : []),
+    [filteredAndSorted, isSteamShelfMode]
+  );
+
+  const cloudOrFilteredList = useMemo(
+    () =>
+      isSteamShelfMode
+        ? filteredAndSorted.filter((g) => !g.isInstalled)
+        : filteredAndSorted,
+    [filteredAndSorted, isSteamShelfMode]
+  );
+
+  const visibleMainCards = useMemo(
+    () => cloudOrFilteredList.slice(0, visibleCloudCount),
+    [cloudOrFilteredList, visibleCloudCount]
+  );
+
+  const hasMoreCards = visibleMainCards.length < cloudOrFilteredList.length;
+
+  // Automatically load next 30 cards when scrolling near bottom (zero initial RAM spike!)
+  useEffect(() => {
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || !hasMoreCards) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setVisibleCloudCount((prev) => prev + GRID_BATCH_SIZE);
+        }
+      },
+      { rootMargin: "320px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMoreCards, visibleMainCards.length]);
+
   const featuredGame = useMemo(() => {
     if (debouncedHoverId) {
       const hovered = games.find((g) => g.id === debouncedHoverId);
@@ -355,7 +427,6 @@ export function GameGrid() {
     const pool = filteredAndSorted.length > 0 ? filteredAndSorted : games;
     if (pool.length === 0) return null;
 
-    // Prefer last-played installed game, else first installed game with hero art, else first installed
     const installed = pool.filter((g) => g.isInstalled);
     const lastPlayed = [...installed]
       .filter((g) => g.lastPlayedAt)
@@ -416,43 +487,138 @@ export function GameGrid() {
 
   return (
     <div className="h-full overflow-y-auto bg-[#0f1419] animate-view-in">
-      {/* Top Featured / Hovered Splash Art Hero Stage */}
+      {/* Top Steam Showcase Banner */}
       {featuredGame && <FeaturedHeroBanner game={featuredGame} />}
 
-      {/* Calm, Uncluttered Library Cover Grid */}
-      <div className="px-6 pt-3 pb-10">
-        <div className="flex items-center justify-between gap-4 mb-3.5">
-          <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#8ea3b8]">
-            KÜTÜPHANE
-          </h2>
-          <div className="flex items-center gap-3 text-[11px] text-[#5f7489]">
-            <span>{filteredAndSorted.length} oyun</span>
-            <span className="inline-flex items-center gap-1">
-              <HardDrive className="w-3 h-3 text-[#3898db]" />
-              {formatBytes(totalDiskBytes)}
-            </span>
-          </div>
-        </div>
+      {/* Steam Library Home Shelves */}
+      <div className="px-6 pt-3 pb-12 space-y-8">
+        {/* Shelf 1: SON OYNANANLAR (Steam "Recent Games" Shelf) */}
+        {isSteamShelfMode && recentGames.length > 0 && (
+          <section>
+            <div className="flex items-center justify-between gap-4 mb-3 border-b border-[#1c2632] pb-2">
+              <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#9db4ca] flex items-center gap-2">
+                <Clock className="w-3.5 h-3.5 text-[#3898db]" />
+                SON OYNANANLAR
+              </h2>
+              <span className="text-[11px] text-[#5f7489]">
+                Hızlı devam et
+              </span>
+            </div>
 
-        {filteredAndSorted.length === 0 ? (
-          <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-10 text-center text-xs text-[#8ea3b8]">
-            Arama veya filtre kriterlerine uyan oyun bulunamadı.
-          </div>
-        ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4">
-            {filteredAndSorted.map((game, index) => (
-              <GameCard
-                key={game.id}
-                game={game}
-                index={index}
-                isFeatured={featuredGame?.id === game.id}
-                onSelect={selectGame}
-                onHover={setHoveredGameId}
-                onDelete={deleteGame}
-              />
-            ))}
-          </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5">
+              {recentGames.map((game, index) => (
+                <div key={`recent-${game.id}`} className="space-y-1">
+                  <GameCard
+                    game={game}
+                    index={index}
+                    isFeatured={featuredGame?.id === game.id}
+                    onSelect={selectGame}
+                    onHover={setHoveredGameId}
+                    onDelete={deleteGame}
+                    onPlay={launchGame}
+                  />
+                  <div className="px-0.5 text-[10.5px] text-[#6d849b] truncate">
+                    Son: {formatRelativeDate(game.lastPlayedAt)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
         )}
+
+        {/* Shelf 2: YÜKLÜ OYUNLAR (Steam "Ready to Play" Shelf) */}
+        {isSteamShelfMode && installedShelf.length > 0 && (
+          <section>
+            <div className="flex items-center justify-between gap-4 mb-3 border-b border-[#1c2632] pb-2">
+              <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#9db4ca] flex items-center gap-2">
+                <HardDrive className="w-3.5 h-3.5 text-[#6db634]" />
+                YÜKLÜ OYUNLAR ({installedShelf.length})
+              </h2>
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#7a92aa]">
+                Toplam disk: <strong className="text-[#c7d6e6]">{formatBytes(totalDiskBytes)}</strong>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4">
+              {installedShelf.map((game, index) => (
+                <GameCard
+                  key={game.id}
+                  game={game}
+                  index={index}
+                  isFeatured={featuredGame?.id === game.id}
+                  onSelect={selectGame}
+                  onHover={setHoveredGameId}
+                  onDelete={deleteGame}
+                  onPlay={launchGame}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Shelf 3: BULUT KÜTÜPHANESİ / FİLTRELENMİŞ SONUÇLAR (Progressive Virtualized Batching) */}
+        <section>
+          <div className="flex items-center justify-between gap-4 mb-3 border-b border-[#1c2632] pb-2">
+            <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#8ea3b8] flex items-center gap-2">
+              <Cloud className="w-3.5 h-3.5 text-[#3898db]" />
+              {isSteamShelfMode
+                ? `BULUT KÜTÜPHANESİ (${cloudOrFilteredList.length})`
+                : `KÜTÜPHANE (${filteredAndSorted.length})`}
+            </h2>
+            {!isSteamShelfMode && (
+              <div className="flex items-center gap-3 text-[11px] text-[#5f7489]">
+                <span>{filteredAndSorted.length} oyun</span>
+                <span className="inline-flex items-center gap-1">
+                  <HardDrive className="w-3 h-3 text-[#3898db]" />
+                  {formatBytes(totalDiskBytes)}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {cloudOrFilteredList.length === 0 ? (
+            !isSteamShelfMode ? (
+              <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-10 text-center text-xs text-[#8ea3b8]">
+                Arama veya filtre kriterlerine uyan oyun bulunamadı.
+              </div>
+            ) : (
+              <div className="bg-[#131a22] border border-[#1e2936] rounded-lg p-6 text-center text-xs text-[#687e94]">
+                Yüklü olmayan bulut oyunu bulunmuyor. Ayarlar&apos;dan Steam, Epic veya GOG hesabını
+                bağlayabilirsin.
+              </div>
+            )
+          ) : (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4">
+                {visibleMainCards.map((game, index) => (
+                  <GameCard
+                    key={game.id}
+                    game={game}
+                    index={index}
+                    isFeatured={featuredGame?.id === game.id}
+                    onSelect={selectGame}
+                    onHover={setHoveredGameId}
+                    onDelete={deleteGame}
+                    onPlay={launchGame}
+                  />
+                ))}
+              </div>
+
+              {hasMoreCards && (
+                <div ref={loadMoreSentinelRef} className="pt-6 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCloudCount((prev) => prev + GRID_BATCH_SIZE)}
+                    className="px-5 py-2 rounded-md bg-[#172029] hover:bg-[#1f2b37] border border-[#263445] text-xs font-medium text-[#b8cadc] hover:text-[#ffffff] transition-colors cursor-pointer"
+                  >
+                    Daha Fazla Göster ({cloudOrFilteredList.length - visibleMainCards.length} oyun
+                    kaldı)
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
       </div>
     </div>
   );

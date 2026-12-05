@@ -5,8 +5,8 @@ pub mod runtime;
 pub mod scanners;
 
 use crate::db::models::{
-    ConnectedAccount, GameRecord, NewGameInput, PlaySession, RunningGameStatus, ScanCandidate,
-    ScanSummary, SecretStatus, SyncSummary, UpdateGameInput,
+    ConnectedAccount, GameRecord, NewGameInput, PlaySession, QuickSyncResult, RunningGameStatus,
+    ScanCandidate, ScanSummary, SecretStatus, SyncSummary, UpdateGameInput,
 };
 use crate::db::Database;
 use crate::integrations::secrets::{
@@ -114,6 +114,14 @@ async fn scan_local_games(
     })
     .await
     .map_err(|e| format!("Tarama görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+async fn quick_sync_new_games(state: State<'_, AppState>) -> Result<QuickSyncResult, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || scanners::run_incremental_manifest_sync(&db))
+        .await
+        .map_err(|e| format!("Hızlı senkronizasyon hatası: {e}"))?
 }
 
 #[tauri::command]
@@ -276,31 +284,34 @@ async fn enrich_missing_metadata(
     state: State<'_, AppState>,
     limit: Option<usize>,
     force_artwork: Option<bool>,
+    only_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
     let games = state.db.list_games(false)?;
-    let max_count = limit.unwrap_or(50);
+    let max_count = limit.unwrap_or(20);
     let force_art = force_artwork.unwrap_or(false);
     let has_sgdb = has_secret(KEY_STEAMGRIDDB_API);
+    let id_filter: Option<std::collections::HashSet<String>> =
+        only_ids.map(|v| v.into_iter().collect());
     let mut updated = 0usize;
 
     let mut targets: Vec<GameRecord> = games
         .into_iter()
         .filter(|g| {
-            let missing_scores =
-                g.metadata.hltb_main_hours.is_none() || g.metadata.metacritic_score.is_none();
-            let missing_est_size = !g.is_installed && g.metadata.estimated_size_bytes.is_none();
-            let missing_art = g.metadata.cover_url.is_none()
-                || (g.is_installed
-                    && (g.metadata.cover_local_path.is_none()
-                        || g.metadata.hero_local_path.is_none()));
+            if let Some(ref ids) = id_filter {
+                if !ids.contains(&g.id) {
+                    return false;
+                }
+            }
+            if force_art {
+                return true;
+            }
+            // True cache discipline: once a game has been enriched (`updated_at.is_some()`),
+            // never re-fetch it on startup just because Metacritic/HLTB had no entry for it!
+            // Only enrich brand-new uncached games (or installed games upgrading to SteamGridDB).
+            let never_enriched = g.metadata.updated_at.is_none();
             let needs_sgdb_upgrade =
                 has_sgdb && g.is_installed && g.metadata.steamgriddb_id.is_none();
-            force_art
-                || g.metadata.updated_at.is_none()
-                || missing_scores
-                || missing_est_size
-                || missing_art
-                || needs_sgdb_upgrade
+            never_enriched || needs_sgdb_upgrade
         })
         .collect();
 
@@ -313,7 +324,11 @@ async fn enrich_missing_metadata(
     targets.truncate(max_count);
 
     for game in targets {
-        if let Ok(enriched) = metadata::enrich_game(&state.db, &game).await {
+        // Only cache heavy Hero/Logo banners on disk for installed games during batch runs
+        let cache_heavy = game.is_installed || force_art;
+        if let Ok(enriched) =
+            metadata::enrich_game_with_options(&state.db, &game, cache_heavy).await
+        {
             updated += 1;
             let _ = app.emit("game-metadata-updated", &enriched);
         }
@@ -457,6 +472,17 @@ async fn install_app_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Keep WebView2 ultra-lightweight on Windows (caps V8 heap, single renderer process, bounded cache)
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--js-flags=--max-old-space-size=128 --renderer-process-limit=1 --disk-cache-size=33554432 --media-cache-size=8388608 --disable-background-networking",
+            );
+        }
+    }
+
     let database = Database::init().expect("SQLite veritabanı başlatılamadı");
     let state = AppState {
         db: Arc::new(database),
@@ -464,6 +490,14 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // If user clicks GameLauncher while it's already open or in tray, wake & focus it instead of launching a 2nd process!
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
@@ -538,6 +572,7 @@ pub fn run() {
             count_dismissed_games,
             list_drives,
             scan_local_games,
+            quick_sync_new_games,
             list_scan_candidates,
             approve_scan_candidate,
             ignore_scan_candidate,

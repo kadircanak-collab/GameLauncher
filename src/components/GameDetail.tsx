@@ -60,29 +60,17 @@ export function GameDetail({ game }: Props) {
 
   const isRunning = runningGame?.gameId === game.id;
 
-  // Automatically fetch Metacritic + HLTB + Estimated Install Size + SteamGridDB if missing when opening any game
+  // Only auto-enrich once if this game has NEVER been cached (`updatedAt === null`),
+  // preventing repeated network traffic & re-renders on already-cached titles.
   useEffect(() => {
-    const missingScores =
-      game.metadata.metacriticScore == null && game.metadata.hltbMainHours == null;
-    const missingEstimatedSize =
-      !game.isInstalled && game.metadata.estimatedSizeBytes == null;
-    if ((missingScores || missingEstimatedSize) && !autoEnrichedIds[game.id] && !isEnriching) {
+    if (!game.metadata.updatedAt && !autoEnrichedIds[game.id] && !isEnriching) {
       setAutoEnrichedIds((prev) => ({ ...prev, [game.id]: true }));
       api
         .enrichGameMetadata(game.id)
         .then(() => refreshGames())
         .catch(() => {});
     }
-  }, [
-    game.id,
-    game.isInstalled,
-    game.metadata.metacriticScore,
-    game.metadata.hltbMainHours,
-    game.metadata.estimatedSizeBytes,
-    autoEnrichedIds,
-    isEnriching,
-    refreshGames,
-  ]);
+  }, [game.id, game.metadata.updatedAt, autoEnrichedIds, isEnriching, refreshGames]);
 
   useEffect(() => {
     setHeroStage(0);
@@ -147,6 +135,7 @@ export function GameDetail({ game }: Props) {
           <img
             src={heroSrc}
             alt={game.title}
+            decoding="async"
             onError={() => setHeroStage((s) => (s < 2 ? ((s + 1) as 0 | 1 | 2) : 2))}
             className="w-full h-full object-cover object-center opacity-80 animate-backdrop-fade"
           />
@@ -154,8 +143,9 @@ export function GameDetail({ game }: Props) {
           <img
             src={coverSrc}
             alt={game.title}
+            decoding="async"
             onError={() => setCoverStage((s) => (s < 2 ? ((s + 1) as 0 | 1 | 2) : 2))}
-            className="w-full h-full object-cover object-center blur-md opacity-40 scale-110"
+            className="w-full h-full object-cover object-center opacity-35"
           />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-[#1b2938] via-[#131c26] to-[#0f1419]" />
@@ -323,6 +313,22 @@ export function GameDetail({ game }: Props) {
                 </div>
               </div>
             )}
+            <div className="hidden xl:block">
+              <div className="text-[10.5px] uppercase tracking-wider text-[#5f7489] font-semibold">
+                Metacritic
+              </div>
+              <div className="text-sm font-semibold text-[#c4d3e2]">
+                {game.metadata.metacriticScore ?? "—"}
+              </div>
+            </div>
+            <div className="hidden xl:block">
+              <div className="text-[10.5px] uppercase tracking-wider text-[#5f7489] font-semibold">
+                HLTB %100
+              </div>
+              <div className="text-sm font-semibold text-[#e5c068]">
+                {formatHltbHours(game.metadata.hltbCompletionistHours)}
+              </div>
+            </div>
           </div>
         </div>
 
