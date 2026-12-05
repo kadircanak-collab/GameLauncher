@@ -142,6 +142,10 @@ export interface UpdateInfo {
   installerName: string | null;
   installerUrl: string | null;
   installerSizeBytes: number | null;
+  binaryName: string | null;
+  binaryUrl: string | null;
+  binarySizeBytes: number | null;
+  supportsInPlace: boolean;
   checksumUrl: string | null;
   publishedAt: string | null;
 }
@@ -150,7 +154,7 @@ export interface UpdateProgress {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
-  stage: "downloading" | "verifying" | "launching" | string;
+  stage: "downloading" | "verifying" | "applying" | "launching" | string;
 }
 
 export type ActiveTab = "library" | "scanner" | "settings";

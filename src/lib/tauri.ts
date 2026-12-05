@@ -115,14 +115,22 @@ export const api = {
 
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
 
-  installAppUpdate: (
-    installerUrl: string,
-    installerName: string,
-    checksumUrl?: string | null
-  ) =>
+  getJustUpdatedVersion: () => invoke<string | null>("get_just_updated_version"),
+
+  installAppUpdate: (params: {
+    installerUrl: string;
+    installerName: string;
+    checksumUrl?: string | null;
+    binaryUrl?: string | null;
+    binaryName?: string | null;
+    latestVersion?: string | null;
+  }) =>
     invoke<void>("install_app_update", {
-      installerUrl,
-      installerName,
-      checksumUrl: checksumUrl ?? null,
+      installerUrl: params.installerUrl,
+      installerName: params.installerName,
+      checksumUrl: params.checksumUrl ?? null,
+      binaryUrl: params.binaryUrl ?? null,
+      binaryName: params.binaryName ?? null,
+      latestVersion: params.latestVersion ?? null,
     }),
 };

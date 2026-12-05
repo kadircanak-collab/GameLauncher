@@ -7,6 +7,7 @@ import { ScannerView } from "./components/ScannerView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import { UpdateModal } from "./components/UpdateModal";
 import { installGlobalSoundListeners } from "./lib/sound";
 import { useLauncherStore } from "./stores/useLauncherStore";
 import type { GameRecord, RunningGameStatus, UpdateProgress } from "./types/game";
@@ -93,6 +94,9 @@ export function App() {
           {activeTab === "settings" && <SettingsView key="settings" />}
         </main>
       </div>
+
+      {/* One-Click In-Place Update Modal */}
+      <UpdateModal />
 
       {/* Floating Toast Notification */}
       {toast && (

@@ -569,7 +569,7 @@ export function SettingsView() {
               <Download className="w-4 h-4 text-[#3898db]" />
               <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
               <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
-                v{updateInfo?.currentVersion ?? "0.2.1"}
+                v{updateInfo?.currentVersion ?? "0.2.2"}
               </span>
               {updateInfo?.updateAvailable && (
                 <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">
@@ -578,9 +578,9 @@ export function SettingsView() {
               )}
             </div>
             <p className="text-xs text-[#8ea3b8]">
-              GitHub Releases üzerinden yeni sürümleri kontrol eder, indirme sonrası{" "}
-              <strong className="text-[#e6edf5]">SHA-256 bütünlük doğrulaması</strong> yapıp
-              kurulumu doğrudan başlatır.
+              GitHub Releases üzerinden yeni sürümleri kontrol eder,{" "}
+              <strong className="text-[#e6edf5]">SHA-256 doğrulaması</strong> yapıp uygulamayı
+              kaldırmadan doğrudan yerinde günceller ve otomatik yeniden başlatır.
             </p>
           </div>
 
@@ -597,7 +597,7 @@ export function SettingsView() {
               {isCheckingUpdate ? "Kontrol Ediliyor..." : "Güncellemeleri Kontrol Et"}
             </button>
 
-            {updateInfo?.updateAvailable && updateInfo.installerUrl && (
+            {updateInfo?.updateAvailable && (updateInfo.binaryUrl || updateInfo.installerUrl) && (
               <button
                 type="button"
                 disabled={isInstallingUpdate}
@@ -606,8 +606,8 @@ export function SettingsView() {
               >
                 <Download className="w-3.5 h-3.5" />
                 {isInstallingUpdate
-                  ? "İndiriliyor..."
-                  : `v${updateInfo.latestVersion} İndir ve Kur`}
+                  ? "Güncelleniyor..."
+                  : `v${updateInfo.latestVersion} Güncelle ve Yeniden Başlat`}
               </button>
             )}
           </div>
@@ -619,9 +619,11 @@ export function SettingsView() {
               <span>
                 {updateProgress.stage === "verifying"
                   ? "SHA-256 güvenlik doğrulaması yapılıyor..."
-                  : updateProgress.stage === "launching"
-                    ? "Doğrulandı! Kurulum başlatılıyor..."
-                    : `İndiriliyor (${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)})`}
+                  : updateProgress.stage === "applying"
+                    ? "Yeni sürüm uygulanıyor, uygulama yeniden başlatılıyor..."
+                    : updateProgress.stage === "launching"
+                      ? "Doğrulandı! Sessiz güncelleme başlatılıyor..."
+                      : `İndiriliyor (${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)})`}
               </span>
               <span className="font-mono font-semibold text-[#4da8e8]">
                 %{updateProgress.percent}

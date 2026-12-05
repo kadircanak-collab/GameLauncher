@@ -28,6 +28,7 @@ use tauri_plugin_opener::OpenerExt;
 pub struct AppState {
     pub db: Arc<Database>,
     pub tracker: Arc<PlaytimeTracker>,
+    pub just_updated_version: std::sync::Mutex<Option<String>>,
 }
 
 #[tauri::command]
@@ -547,12 +548,36 @@ async fn install_app_update(
     installer_url: String,
     installer_name: String,
     checksum_url: Option<String>,
+    binary_url: Option<String>,
+    binary_name: Option<String>,
+    latest_version: Option<String>,
 ) -> Result<(), String> {
-    updater::download_and_install_update(app, installer_url, installer_name, checksum_url).await
+    updater::download_and_install_update(
+        app,
+        installer_url,
+        installer_name,
+        checksum_url,
+        binary_url,
+        binary_name,
+        latest_version,
+    )
+    .await
+}
+
+#[tauri::command]
+fn get_just_updated_version(state: State<'_, AppState>) -> Option<String> {
+    state
+        .just_updated_version
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Handle --wait-pid & cleanup .old.exe BEFORE single-instance mutex initializes!
+    let just_updated = updater::handle_post_update_startup();
+
     // Keep WebView2 ultra-lightweight on Windows (caps V8 heap, single renderer process, bounded cache)
     #[cfg(target_os = "windows")]
     {
@@ -568,6 +593,7 @@ pub fn run() {
     let state = AppState {
         db: Arc::new(database),
         tracker: Arc::new(PlaytimeTracker::new()),
+        just_updated_version: std::sync::Mutex::new(just_updated),
     };
 
     tauri::Builder::default()
@@ -681,6 +707,7 @@ pub fn run() {
             connect_sync_gog,
             check_for_updates,
             install_app_update,
+            get_just_updated_version,
         ])
         .run(tauri::generate_context!())
         .expect("GameLauncher başlatılırken hata oluştu");

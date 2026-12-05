@@ -31,6 +31,7 @@ export function TopBar() {
     typingSoundEnabled,
     toggleTypingSound,
     updateInfo,
+    setUpdateModalOpen,
   } = useLauncherStore();
 
   const tabClass = (active: boolean) =>
@@ -93,12 +94,12 @@ export function TopBar() {
       <div className="flex items-center gap-2 shrink-0">
         {updateInfo?.updateAvailable && (
           <button
-            onClick={() => setActiveTab("settings")}
-            title={`Yeni sürüm mevcut: v${updateInfo.latestVersion} — Güncellemek için Ayarlar'ı aç`}
+            onClick={() => setUpdateModalOpen(true)}
+            title={`Yeni sürüm mevcut: v${updateInfo.latestVersion} — Kaldırmadan tek tıkla güncelle`}
             className="px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#5ba32b]/20 hover:bg-[#5ba32b]/30 text-[#9de66a] border border-[#5ba32b]/50 flex items-center gap-1.5 transition-all active:scale-[0.97] cursor-pointer whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>v{updateInfo.latestVersion} Mevcut</span>
+            <span>v{updateInfo.latestVersion} Güncelle</span>
           </button>
         )}
 

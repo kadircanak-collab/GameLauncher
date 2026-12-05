@@ -60,6 +60,7 @@ interface LauncherStore {
   toast: { kind: "info" | "success" | "error"; message: string } | null;
 
   updateInfo: UpdateInfo | null;
+  updateModalOpen: boolean;
   isCheckingUpdate: boolean;
   isInstallingUpdate: boolean;
   updateProgress: UpdateProgress | null;
@@ -67,6 +68,7 @@ interface LauncherStore {
   toggleSound: () => void;
   toggleTypingSound: () => void;
   setActiveTab: (tab: ActiveTab) => void;
+  setUpdateModalOpen: (open: boolean) => void;
   selectGame: (id: string | null) => void;
   setHoveredGameId: (id: string | null) => void;
   setSearchQuery: (q: string) => void;
@@ -126,6 +128,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   toast: null,
 
   updateInfo: null,
+  updateModalOpen: false,
   isCheckingUpdate: false,
   isInstallingUpdate: false,
   updateProgress: null,
@@ -155,6 +158,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   },
 
   setActiveTab: (activeTab) => set({ activeTab }),
+  setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
   selectGame: (selectedGameId) => set({ selectedGameId, activeTab: "library" }),
   setHoveredGameId: (hoveredGameId) => set({ hoveredGameId }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
@@ -184,16 +188,25 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
     set({ isLoading: true });
     try {
       // 1. Instant startup directly from local SQLite cache (0 disk walks, 0 network calls!)
-      const [games, candidates, accounts, secretStatus, drives, runningGame, dismissedCount] =
-        await Promise.all([
-          api.listGames(false),
-          api.listScanCandidates("pending"),
-          api.listAccounts(),
-          api.getSecretStatus(),
-          api.listDrives(),
-          api.getRunningGame(),
-          api.countDismissedGames().catch(() => 0),
-        ]);
+      const [
+        games,
+        candidates,
+        accounts,
+        secretStatus,
+        drives,
+        runningGame,
+        dismissedCount,
+        justUpdatedVer,
+      ] = await Promise.all([
+        api.listGames(false),
+        api.listScanCandidates("pending"),
+        api.listAccounts(),
+        api.getSecretStatus(),
+        api.listDrives(),
+        api.getRunningGame(),
+        api.countDismissedGames().catch(() => 0),
+        api.getJustUpdatedVersion().catch(() => null),
+      ]);
       set({
         games,
         candidates,
@@ -204,6 +217,13 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         dismissedCount,
         isLoading: false,
       });
+
+      if (justUpdatedVer) {
+        get().showToast(
+          "success",
+          `GameLauncher v${justUpdatedVer} sürümüne başarıyla güncellendi!`
+        );
+      }
 
       // 2. Quiet, lightweight incremental check after UI settles:
       //    - NEVER runs heavy full-PC 3rd-party WalkDir scan on startup
@@ -493,13 +513,25 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
 
   installUpdate: async () => {
     const info = get().updateInfo;
-    if (!info?.installerUrl || !info.installerName) {
-      get().showToast("error", "İndirilebilir kurulum dosyası bulunamadı.");
+    const hasBinary = Boolean(info?.binaryUrl && info?.binaryName);
+    const hasInstaller = Boolean(info?.installerUrl && info?.installerName);
+    if (!info || (!hasBinary && !hasInstaller)) {
+      get().showToast("error", "İndirilebilir güncelleme paketi bulunamadı.");
       return;
     }
-    set({ isInstallingUpdate: true, updateProgress: { downloadedBytes: 0, totalBytes: 0, percent: 0, stage: "downloading" } });
+    set({
+      isInstallingUpdate: true,
+      updateProgress: { downloadedBytes: 0, totalBytes: 0, percent: 0, stage: "downloading" },
+    });
     try {
-      await api.installAppUpdate(info.installerUrl, info.installerName, info.checksumUrl);
+      await api.installAppUpdate({
+        installerUrl: info.installerUrl ?? info.binaryUrl!,
+        installerName: info.installerName ?? info.binaryName!,
+        checksumUrl: info.checksumUrl,
+        binaryUrl: info.binaryUrl,
+        binaryName: info.binaryName,
+        latestVersion: info.latestVersion,
+      });
     } catch (err) {
       set({ isInstallingUpdate: false, updateProgress: null });
       get().showToast("error", `Güncelleme hatası: ${String(err)}`);
