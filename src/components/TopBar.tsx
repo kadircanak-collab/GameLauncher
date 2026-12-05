@@ -1,6 +1,7 @@
 import {
   ArrowDownWideNarrow,
   Download,
+  Heart,
   Keyboard,
   LayoutGrid,
   Radar,
@@ -15,10 +16,13 @@ import type { SortBy } from "../types/game";
 
 export function TopBar() {
   const {
+    games,
     activeTab,
     setActiveTab,
     selectGame,
     selectedGameId,
+    installFilter,
+    setInstallFilter,
     candidates,
     sortBy,
     setSortBy,
@@ -33,6 +37,10 @@ export function TopBar() {
     updateInfo,
     setUpdateModalOpen,
   } = useLauncherStore();
+
+  const favoritesCount = games.reduce((acc, g) => acc + (g.favorite ? 1 : 0), 0);
+  const isFavoritesTab = activeTab === "library" && !selectedGameId && installFilter === "favorites";
+  const isLibraryTab = activeTab === "library" && !isFavoritesTab;
 
   const tabClass = (active: boolean) =>
     `relative px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide flex items-center gap-1.5 transition-all duration-200 spring-transition active:scale-[0.98] cursor-pointer whitespace-nowrap ${
@@ -49,15 +57,39 @@ export function TopBar() {
           onClick={() => {
             setActiveTab("library");
             selectGame(null);
+            if (installFilter === "favorites") {
+              setInstallFilter("all");
+            }
           }}
-          className={tabClass(activeTab === "library")}
+          className={tabClass(isLibraryTab)}
         >
           <LayoutGrid
             className={`w-3.5 h-3.5 ${
-              activeTab === "library" ? "text-[#3898db]" : "text-[#5f7489]"
+              isLibraryTab ? "text-[#3898db]" : "text-[#5f7489]"
             }`}
           />
           <span>KÜTÜPHANE</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveTab("library");
+            selectGame(null);
+            setInstallFilter("favorites");
+          }}
+          className={tabClass(isFavoritesTab)}
+        >
+          <Heart
+            className={`w-3.5 h-3.5 ${
+              isFavoritesTab ? "text-rose-400 fill-rose-400" : "text-[#5f7489]"
+            }`}
+          />
+          <span>FAVORİLER</span>
+          {favoritesCount > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-500/25 text-rose-300 border border-rose-400/35">
+              {favoritesCount}
+            </span>
+          )}
         </button>
 
         <button

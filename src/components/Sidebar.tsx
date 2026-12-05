@@ -108,31 +108,37 @@ const SidebarGameRow = memo(function SidebarGameRow({
   game,
   isSelected,
   isRunning,
-  onSelect,
-  onHover,
+  onPreview,
+  onOpenDetail,
+  onToggleFavorite,
   onDelete,
 }: {
   game: GameRecord;
   isSelected: boolean;
   isRunning: boolean;
-  onSelect: (id: string) => void;
-  onHover: (id: string) => void;
+  onPreview: (id: string) => void;
+  onOpenDetail: (id: string) => void;
+  onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
   return (
     <div
       role="button"
       tabIndex={0}
-      onClick={() => onSelect(game.id)}
+      title="Önizlemek için tek tıkla • Detaylara girmek için çift tıkla"
+      onClick={() => onPreview(game.id)}
+      onDoubleClick={() => onOpenDetail(game.id)}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
+        if (e.key === "Enter") {
           e.preventDefault();
-          onSelect(game.id);
+          onOpenDetail(game.id);
+        } else if (e.key === " ") {
+          e.preventDefault();
+          onPreview(game.id);
         }
       }}
       onMouseEnter={() => {
         soundEngine.playHover();
-        onHover(game.id);
       }}
       className={`sidebar-row-perf relative h-[30px] px-2 flex items-center gap-2 text-left rounded-[4px] transition-colors duration-100 cursor-pointer group ${
         isSelected
@@ -160,9 +166,22 @@ const SidebarGameRow = memo(function SidebarGameRow({
         {game.title}
       </span>
 
-      {game.favorite && (
-        <Heart className="w-2.5 h-2.5 text-rose-400/80 fill-rose-400/80 shrink-0 group-hover:hidden" />
-      )}
+      <button
+        type="button"
+        title={game.favorite ? "Favorilerden çıkar" : "Favorilere ekle"}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleFavorite(game.id);
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        className={`p-0.5 rounded transition-opacity duration-100 shrink-0 cursor-pointer ${
+          game.favorite
+            ? "text-rose-400 opacity-100"
+            : "opacity-0 group-hover:opacity-100 text-[#5f7489] hover:text-rose-400"
+        }`}
+      >
+        <Heart className={`w-2.5 h-2.5 ${game.favorite ? "fill-current" : ""}`} />
+      </button>
 
       <button
         type="button"
@@ -172,6 +191,7 @@ const SidebarGameRow = memo(function SidebarGameRow({
           e.stopPropagation();
           onDelete(game.id);
         }}
+        onDoubleClick={(e) => e.stopPropagation()}
         className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-[#5f7489] hover:text-rose-400 hover:bg-rose-500/15 transition-opacity duration-100 shrink-0 cursor-pointer"
       >
         <Trash2 className="w-3 h-3" />
@@ -187,7 +207,9 @@ export function Sidebar() {
     setActiveTab,
     selectedGameId,
     selectGame,
-    setHoveredGameId,
+    hoveredGameId: previewedGameId,
+    setHoveredGameId: setPreviewedGameId,
+    toggleFavorite,
     deleteGame,
     searchQuery,
     setSearchQuery,
@@ -198,6 +220,12 @@ export function Sidebar() {
     runningGame,
     stopTracking,
   } = useLauncherStore();
+
+  function handlePreviewFromSidebar(id: string) {
+    setActiveTab("library");
+    selectGame(null);
+    setPreviewedGameId(id);
+  }
 
   const [favoritesOpen, setFavoritesOpen] = useState(true);
   const [installedOpen, setInstalledOpen] = useState(true);
@@ -389,10 +417,11 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={`fav-${game.id}`}
                         game={game}
-                        isSelected={selectedGameId === game.id}
+                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
                         isRunning={runningGame?.gameId === game.id}
-                        onSelect={selectGame}
-                        onHover={setHoveredGameId}
+                        onPreview={handlePreviewFromSidebar}
+                        onOpenDetail={selectGame}
+                        onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}
                       />
                     ))}
@@ -427,10 +456,11 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={game.id}
                         game={game}
-                        isSelected={selectedGameId === game.id}
+                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
                         isRunning={runningGame?.gameId === game.id}
-                        onSelect={selectGame}
-                        onHover={setHoveredGameId}
+                        onPreview={handlePreviewFromSidebar}
+                        onOpenDetail={selectGame}
+                        onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}
                       />
                     ))
@@ -461,10 +491,11 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={game.id}
                         game={game}
-                        isSelected={selectedGameId === game.id}
+                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
                         isRunning={runningGame?.gameId === game.id}
-                        onSelect={selectGame}
-                        onHover={setHoveredGameId}
+                        onPreview={handlePreviewFromSidebar}
+                        onOpenDetail={selectGame}
+                        onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}
                       />
                     ))}

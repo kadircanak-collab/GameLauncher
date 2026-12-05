@@ -1,6 +1,6 @@
 [package]
 name = "game-launcher"
-version = "0.2.2"
+version = "0.2.3"
 description = "Windows için düşük kaynak tüketimli, Steam benzeri oyun launcher"
 authors = ["GameLauncher"]
 edition = "2021"

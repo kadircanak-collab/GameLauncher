@@ -91,6 +91,7 @@ interface LauncherStore {
   approveCandidate: (candidateId: string, customTitle?: string) => Promise<void>;
   ignoreCandidate: (candidateId: string) => Promise<void>;
   updateGame: (input: UpdateGameInput) => Promise<void>;
+  toggleFavorite: (gameId: string) => Promise<void>;
   deleteGame: (gameId: string) => Promise<void>;
   restoreDismissedGames: () => Promise<void>;
   enrichSingleGame: (gameId: string) => Promise<void>;
@@ -380,6 +381,28 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
       get().showToast("success", `"${updated.title}" güncellendi.`);
     } catch (err) {
       get().showToast("error", `Güncelleme hatası: ${String(err)}`);
+    }
+  },
+
+  toggleFavorite: async (gameId) => {
+    const target = get().games.find((g) => g.id === gameId);
+    if (!target) return;
+    const nextFav = !target.favorite;
+    // Optimistic update for instant tactile feedback
+    set((s) => ({
+      games: s.games.map((g) => (g.id === gameId ? { ...g, favorite: nextFav } : g)),
+    }));
+    try {
+      const updated = await api.updateGame({ id: gameId, favorite: nextFav });
+      set((s) => ({
+        games: s.games.map((g) => (g.id === updated.id ? updated : g)),
+      }));
+    } catch (err) {
+      // Roll back on failure
+      set((s) => ({
+        games: s.games.map((g) => (g.id === gameId ? { ...g, favorite: target.favorite } : g)),
+      }));
+      get().showToast("error", `Favori güncellenemedi: ${String(err)}`);
     }
   },
 

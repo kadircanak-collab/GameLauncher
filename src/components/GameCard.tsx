@@ -16,8 +16,9 @@ interface Props {
   game: GameRecord;
   index: number;
   isFeatured: boolean;
-  onSelect: (id: string) => void;
-  onHover: (id: string) => void;
+  onPreview: (id: string) => void;
+  onOpenDetail: (id: string) => void;
+  onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
   onPlay?: (id: string) => void;
 }
@@ -26,8 +27,9 @@ export const GameCard = memo(function GameCard({
   game,
   index,
   isFeatured,
-  onSelect,
-  onHover,
+  onPreview,
+  onOpenDetail,
+  onToggleFavorite,
   onDelete,
   onPlay,
 }: Props) {
@@ -57,27 +59,31 @@ export const GameCard = memo(function GameCard({
     <div
       role="button"
       tabIndex={0}
-      onClick={() => onSelect(game.id)}
+      title="Önizlemek için tek tıkla • Detaylara girmek için çift tıkla"
+      onClick={() => onPreview(game.id)}
+      onDoubleClick={() => onOpenDetail(game.id)}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
+        if (e.key === "Enter") {
           e.preventDefault();
-          onSelect(game.id);
+          onOpenDetail(game.id);
+        } else if (e.key === " ") {
+          e.preventDefault();
+          onPreview(game.id);
         }
       }}
       onMouseEnter={() => {
         soundEngine.playHover();
-        onHover(game.id);
       }}
       style={index < 18 ? { animationDelay: `${index * 16}ms` } : undefined}
-      className={`card-perf group relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-[#172029] border transition-transform duration-200 spring-transition hover:-translate-y-1 active:scale-[0.98] steam-card-shadow text-left cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#3898db] ${
+      className={`card-perf group relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-[#172029] border transition-transform duration-200 spring-transition hover:-translate-y-1 active:scale-[0.98] steam-card-shadow text-left cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#3898db] select-none ${
         index < 18 ? "animate-card-in" : ""
       } ${
         isFeatured
-          ? "border-[#3898db]/75"
-          : "border-[#222f3d] hover:border-[#3898db]/65"
+          ? "border-[#3898db] ring-1 ring-[#3898db]/60"
+          : "border-[#222f3d] hover:border-[#3898db]/60"
       } ${!game.isInstalled ? "opacity-80 hover:opacity-100" : ""}`}
     >
-      {/* Cover Art (async decode + lazy load so WebView2 never spikes RAM) */}
+      {/* Cover Art */}
       {coverSrc ? (
         <img
           src={coverSrc}
@@ -100,7 +106,7 @@ export const GameCard = memo(function GameCard({
         </div>
       )}
 
-      {/* Top Overlay Badges (zero backdrop-blur -> saves 3+ GPU compositor layers per card!) */}
+      {/* Top Overlay Badges + 1-Click Favorite & Remove */}
       <div className="absolute top-2 left-2 right-2 z-20 flex items-start justify-between gap-1">
         <span
           className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border bg-[#0c1118]/90 pointer-events-none ${sourceBadgeClass(
@@ -111,11 +117,6 @@ export const GameCard = memo(function GameCard({
         </span>
 
         <div className="flex items-center gap-1">
-          {game.favorite && (
-            <span className="p-1 rounded bg-[#0c1015]/90 border border-white/10 pointer-events-none">
-              <Heart className="w-2.5 h-2.5 text-rose-400 fill-rose-400" />
-            </span>
-          )}
           {game.metadata.metacriticScore != null && (
             <span
               className={`px-1.5 py-0.5 text-[10px] font-bold rounded border bg-[#0c1118]/90 pointer-events-none ${metacriticColorClass(
@@ -127,12 +128,29 @@ export const GameCard = memo(function GameCard({
           )}
           <button
             type="button"
+            title={game.favorite ? "Favorilerden çıkar" : "Favorilere ekle"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleFavorite(game.id);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`p-1 rounded border transition-all duration-150 cursor-pointer active:scale-90 ${
+              game.favorite
+                ? "bg-[#1a1016]/95 border-rose-400/50 text-rose-400 opacity-100"
+                : "opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#0c1015]/95 border-[#232f3d] text-[#8ea3b8] hover:text-rose-400 hover:border-rose-400/50"
+            }`}
+          >
+            <Heart className={`w-3 h-3 ${game.favorite ? "fill-current" : ""}`} />
+          </button>
+          <button
+            type="button"
             data-sound="remove"
             title={`"${game.title}" oyununu listeden kaldır`}
             onClick={(e) => {
               e.stopPropagation();
               onDelete(game.id);
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded bg-[#0c1015]/95 hover:bg-rose-950 border border-[#232f3d] hover:border-rose-500/50 text-[#8ea3b8] hover:text-rose-300 transition-opacity duration-150 cursor-pointer active:scale-90"
           >
             <Trash2 className="w-3 h-3" />
@@ -150,6 +168,7 @@ export const GameCard = memo(function GameCard({
             e.stopPropagation();
             onPlay(game.id);
           }}
+          onDoubleClick={(e) => e.stopPropagation()}
           className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute right-2.5 bottom-14 z-20 w-9 h-9 rounded-full steam-play-btn text-white flex items-center justify-center shadow-lg transition-all duration-150 cursor-pointer active:scale-90"
         >
           <Play className="w-4 h-4 fill-current translate-x-[1px]" />

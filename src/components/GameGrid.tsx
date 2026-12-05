@@ -5,6 +5,7 @@ import {
   Compass,
   FolderOpen,
   HardDrive,
+  Heart,
   Info,
   Play,
   Radar,
@@ -33,6 +34,7 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
     selectGame,
     launchGame,
     openStorePage,
+    toggleFavorite,
     stopTracking,
     runningGame,
     showToast,
@@ -248,11 +250,23 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
 
             <button
               onClick={() => selectGame(game.id)}
-              title="Oyun detaylarını görüntüle"
+              title="Oyun detaylarını görüntüle (veya karta çift tıkla)"
               className="h-9 px-3.5 rounded-[5px] bg-[#172029]/95 hover:bg-[#1f2b37] border border-[#263445] text-xs font-medium text-[#d4e0ec] hover:text-[#e6edf5] flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Info className="w-3.5 h-3.5 text-[#3898db]" />
               Detaylar
+            </button>
+
+            <button
+              onClick={() => toggleFavorite(game.id)}
+              title={game.favorite ? "Favorilerden çıkar" : "Favorilere ekle"}
+              className={`h-9 w-9 rounded-[5px] border flex items-center justify-center transition-colors cursor-pointer ${
+                game.favorite
+                  ? "bg-rose-500/20 border-rose-400/50 text-rose-400"
+                  : "bg-[#172029]/95 hover:bg-[#1f2b37] border-[#263445] text-[#8ea3b8] hover:text-rose-400"
+              }`}
+            >
+              <Heart className={`w-4 h-4 ${game.favorite ? "fill-current" : ""}`} />
             </button>
 
             {game.installPath && (
@@ -310,13 +324,14 @@ function FeaturedHeroBanner({ game }: { game: GameRecord }) {
 export function GameGrid() {
   const {
     games,
-    hoveredGameId,
-    setHoveredGameId,
+    hoveredGameId: previewedGameId,
+    setHoveredGameId: setPreviewedGameId,
     searchQuery,
     installFilter,
     sourceFilter,
     sortBy,
     selectGame,
+    toggleFavorite,
     deleteGame,
     launchGame,
     setActiveTab,
@@ -324,16 +339,8 @@ export function GameGrid() {
     isScanning,
   } = useLauncherStore();
 
-  const [debouncedHoverId, setDebouncedHoverId] = useState<string | null>(hoveredGameId);
   const [visibleCloudCount, setVisibleCloudCount] = useState<number>(GRID_BATCH_SIZE);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedHoverId(hoveredGameId);
-    }, 110);
-    return () => window.clearTimeout(timer);
-  }, [hoveredGameId]);
 
   // Reset progressive batch window whenever filters/sorting change
   useEffect(() => {
@@ -382,6 +389,11 @@ export function GameGrid() {
       .slice(0, 6);
   }, [games, isSteamShelfMode]);
 
+  const favoriteShelf = useMemo(
+    () => (isSteamShelfMode ? filteredAndSorted.filter((g) => g.favorite) : []),
+    [filteredAndSorted, isSteamShelfMode]
+  );
+
   const installedShelf = useMemo(
     () => (isSteamShelfMode ? filteredAndSorted.filter((g) => g.isInstalled) : []),
     [filteredAndSorted, isSteamShelfMode]
@@ -420,9 +432,9 @@ export function GameGrid() {
   }, [hasMoreCards, visibleMainCards.length]);
 
   const featuredGame = useMemo(() => {
-    if (debouncedHoverId) {
-      const hovered = games.find((g) => g.id === debouncedHoverId);
-      if (hovered) return hovered;
+    if (previewedGameId) {
+      const selected = games.find((g) => g.id === previewedGameId);
+      if (selected) return selected;
     }
 
     const pool = filteredAndSorted.length > 0 ? filteredAndSorted : games;
@@ -439,7 +451,7 @@ export function GameGrid() {
       installed[0] ??
       pool[0]
     );
-  }, [debouncedHoverId, filteredAndSorted, games]);
+  }, [previewedGameId, filteredAndSorted, games]);
 
   const totalDiskBytes = useMemo(
     () =>
@@ -493,6 +505,37 @@ export function GameGrid() {
 
       {/* Steam Library Home Shelves */}
       <div className="px-6 pt-3 pb-12 space-y-8">
+        {/* Shelf 0: FAVORİLER (Dedicated Favorites Shelf) */}
+        {isSteamShelfMode && favoriteShelf.length > 0 && (
+          <section>
+            <div className="flex items-center justify-between gap-4 mb-3 border-b border-[#1c2632] pb-2">
+              <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#e6b4c0] flex items-center gap-2">
+                <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+                FAVORİLER ({favoriteShelf.length})
+              </h2>
+              <span className="text-[11px] text-[#5f7489]">
+                Önizle: 1 tık • Detay: çift tık
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4">
+              {favoriteShelf.map((game, index) => (
+                <GameCard
+                  key={`fav-shelf-${game.id}`}
+                  game={game}
+                  index={index}
+                  isFeatured={featuredGame?.id === game.id}
+                  onPreview={setPreviewedGameId}
+                  onOpenDetail={selectGame}
+                  onToggleFavorite={toggleFavorite}
+                  onDelete={deleteGame}
+                  onPlay={launchGame}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* Shelf 1: SON OYNANANLAR (Steam "Recent Games" Shelf) */}
         {isSteamShelfMode && recentGames.length > 0 && (
           <section>
@@ -513,8 +556,9 @@ export function GameGrid() {
                     game={game}
                     index={index}
                     isFeatured={featuredGame?.id === game.id}
-                    onSelect={selectGame}
-                    onHover={setHoveredGameId}
+                    onPreview={setPreviewedGameId}
+                    onOpenDetail={selectGame}
+                    onToggleFavorite={toggleFavorite}
                     onDelete={deleteGame}
                     onPlay={launchGame}
                   />
@@ -547,8 +591,9 @@ export function GameGrid() {
                   game={game}
                   index={index}
                   isFeatured={featuredGame?.id === game.id}
-                  onSelect={selectGame}
-                  onHover={setHoveredGameId}
+                  onPreview={setPreviewedGameId}
+                  onOpenDetail={selectGame}
+                  onToggleFavorite={toggleFavorite}
                   onDelete={deleteGame}
                   onPlay={launchGame}
                 />
@@ -557,14 +602,23 @@ export function GameGrid() {
           </section>
         )}
 
-        {/* Shelf 3: BULUT KÜTÜPHANESİ / FİLTRELENMİŞ SONUÇLAR (Progressive Virtualized Batching) */}
+        {/* Shelf 3: BULUT KÜTÜPHANESİ / FİLTRELENMİŞ SONUÇLAR */}
         <section>
           <div className="flex items-center justify-between gap-4 mb-3 border-b border-[#1c2632] pb-2">
             <h2 className="text-[11px] font-semibold tracking-[0.12em] uppercase text-[#8ea3b8] flex items-center gap-2">
-              <Cloud className="w-3.5 h-3.5 text-[#3898db]" />
-              {isSteamShelfMode
-                ? `BULUT KÜTÜPHANESİ (${cloudOrFilteredList.length})`
-                : `KÜTÜPHANE (${filteredAndSorted.length})`}
+              {installFilter === "favorites" ? (
+                <>
+                  <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+                  FAVORİLER ({filteredAndSorted.length})
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3.5 h-3.5 text-[#3898db]" />
+                  {isSteamShelfMode
+                    ? `BULUT KÜTÜPHANESİ (${cloudOrFilteredList.length})`
+                    : `KÜTÜPHANE (${filteredAndSorted.length})`}
+                </>
+              )}
             </h2>
             {!isSteamShelfMode && (
               <div className="flex items-center gap-3 text-[11px] text-[#5f7489]">
@@ -578,7 +632,16 @@ export function GameGrid() {
           </div>
 
           {cloudOrFilteredList.length === 0 ? (
-            !isSteamShelfMode ? (
+            installFilter === "favorites" ? (
+              <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-10 text-center space-y-2">
+                <Heart className="w-6 h-6 text-rose-400/70 mx-auto" />
+                <div className="text-sm font-semibold text-[#e6edf5]">Henüz favori oyunun yok</div>
+                <p className="text-xs text-[#8ea3b8] max-w-md mx-auto">
+                  Herhangi bir oyun kartının sağ üstündeki kalp simgesine veya üst özet çubuğundaki
+                  kalp butonuna tıklayarak oyunları favorilerine ekleyebilirsin.
+                </p>
+              </div>
+            ) : !isSteamShelfMode ? (
               <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-10 text-center text-xs text-[#8ea3b8]">
                 Arama veya filtre kriterlerine uyan oyun bulunamadı.
               </div>
@@ -597,8 +660,9 @@ export function GameGrid() {
                     game={game}
                     index={index}
                     isFeatured={featuredGame?.id === game.id}
-                    onSelect={selectGame}
-                    onHover={setHoveredGameId}
+                    onPreview={setPreviewedGameId}
+                    onOpenDetail={selectGame}
+                    onToggleFavorite={toggleFavorite}
                     onDelete={deleteGame}
                     onPlay={launchGame}
                   />
