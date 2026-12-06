@@ -61,10 +61,11 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
             let _ = db.merge_uninstalled_duplicate_into(&game_id, &norm_title);
         }
 
+        if let Some(ref install_path) = discovered.input.install_path {
+            let _ = db.cleanup_misnamed_custom_under_path(install_path);
+        }
+
         if was_inserted {
-            if let Some(ref install_path) = discovered.input.install_path {
-                let _ = db.cleanup_misnamed_custom_under_path(install_path);
-            }
             if let Some(meta) = discovered.initial_metadata {
                 let _ = db.upsert_initial_metadata(&game_id, &meta);
             }
@@ -75,6 +76,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
         }
     }
 
+    let _ = db.cleanup_invalid_library_and_candidates();
     let uninstalled_count = db.mark_removed_installs_offline().unwrap_or(0);
     let _ = db.sanitize_false_playtime_records();
     let total_games = db.list_games(false)?.len();
@@ -148,6 +150,7 @@ pub fn run_full_local_scan(
         }
     }
 
+    let _ = db.cleanup_invalid_library_and_candidates();
     let _ = db.mark_removed_installs_offline();
 
     let known_paths: HashSet<String> = db

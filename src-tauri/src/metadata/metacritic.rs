@@ -68,13 +68,14 @@ struct IgdbImage {
 
 /// Fetches official Metacritic score & URL directly from Metacritic's backend API,
 /// enriched with Steam Store details (description, genres, release date, developer,
-/// fallback cover/splash art) and optional IGDB metadata when credentials are saved.
+/// fallback cover/splash art, and authoritative Steam Store title) and optional IGDB metadata.
 pub async fn fetch_metacritic_and_details(
     client: &Client,
     title: &str,
     steam_appid: Option<&str>,
-) -> Option<GameMetadata> {
+) -> Option<(GameMetadata, Option<String>)> {
     let mut meta = GameMetadata::default();
+    let mut official_steam_name: Option<String> = None;
 
     // 1. Fetch Steam Store details AND direct Metacritic backend concurrently
     let resolved_appid: Option<String> = match steam_appid {
@@ -82,7 +83,7 @@ pub async fn fetch_metacritic_and_details(
         None => resolve_steam_appid(client, title).await,
     };
 
-    let (steam_meta, direct_mc) = tokio::join!(
+    let (steam_res, direct_mc) = tokio::join!(
         async {
             if let Some(ref appid) = resolved_appid {
                 fetch_steam_appdetails(client, appid).await
@@ -93,8 +94,11 @@ pub async fn fetch_metacritic_and_details(
         fetch_metacritic_direct(client, title)
     );
 
-    if let Some(sm) = steam_meta {
+    if let Some((sm, sname)) = steam_res {
         meta = sm;
+        if steam_appid.is_some() {
+            official_steam_name = sname;
+        }
     }
 
     // Use direct Metacritic score when Steam didn't include one (e.g. CS2, ASTRONEER, League of Legends, RimWorld)
@@ -136,8 +140,9 @@ pub async fn fetch_metacritic_and_details(
         || meta.summary.is_some()
         || meta.cover_url.is_some()
         || !meta.genres.is_empty()
+        || official_steam_name.is_some()
     {
-        Some(meta)
+        Some((meta, official_steam_name))
     } else {
         None
     }
@@ -300,7 +305,10 @@ async fn resolve_steam_appid(client: &Client, title: &str) -> Option<String> {
     None
 }
 
-async fn fetch_steam_appdetails(client: &Client, appid: &str) -> Option<GameMetadata> {
+async fn fetch_steam_appdetails(
+    client: &Client,
+    appid: &str,
+) -> Option<(GameMetadata, Option<String>)> {
     let url = format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english");
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -313,6 +321,12 @@ async fn fetch_steam_appdetails(client: &Client, appid: &str) -> Option<GameMeta
         return None;
     }
     let data = entry.get("data")?;
+
+    let official_name = data
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(crate::scanners::steam::clean_steam_title)
+        .filter(|s| !s.is_empty() && !crate::scanners::steam::is_steam_placeholder_title(s));
 
     let metacritic_score = data
         .get("metacritic")
@@ -363,25 +377,28 @@ async fn fetch_steam_appdetails(client: &Client, appid: &str) -> Option<GameMeta
         parse_required_storage_bytes(rec).or_else(|| parse_required_storage_bytes(min))
     });
 
-    Some(GameMetadata {
-        metacritic_score,
-        metacritic_url,
-        summary,
-        genres,
-        release_date,
-        developer,
-        estimated_size_bytes,
-        cover_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"
-        )),
-        hero_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
-        )),
-        logo_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png"
-        )),
-        ..Default::default()
-    })
+    Some((
+        GameMetadata {
+            metacritic_score,
+            metacritic_url,
+            summary,
+            genres,
+            release_date,
+            developer,
+            estimated_size_bytes,
+            cover_url: Some(format!(
+                "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"
+            )),
+            hero_url: Some(format!(
+                "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
+            )),
+            logo_url: Some(format!(
+                "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png"
+            )),
+            ..Default::default()
+        },
+        official_name,
+    ))
 }
 
 /// Parses required install storage (e.g. "Storage: 70 GB available space" or "4500 MB")

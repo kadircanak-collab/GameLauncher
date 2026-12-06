@@ -59,8 +59,9 @@ pub async fn enrich_game_with_options(
     );
 
     let mut merged = GameMetadata::default();
+    let mut repaired_steam_title: Option<String> = None;
 
-    if let Some(mc) = mc_res {
+    if let Some((mc, official_steam_name)) = mc_res {
         merged.igdb_id = mc.igdb_id;
         merged.metacritic_score = mc.metacritic_score;
         merged.metacritic_url = mc.metacritic_url;
@@ -72,6 +73,27 @@ pub async fn enrich_game_with_options(
         merged.cover_url = mc.cover_url;
         merged.hero_url = mc.hero_url;
         merged.logo_url = mc.logo_url;
+        repaired_steam_title = official_steam_name;
+    }
+
+    // Automatically repair Steam placeholder or raw-folder titles (e.g. `appid_221380` / `Age 2 HD` -> `Age of Empires II (2013)`)
+    if game.source == "steam" {
+        if let Some(ref official) = repaired_steam_title {
+            let folder_fallback = game
+                .install_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .map(crate::scanners::epic::beautify_folder_title);
+            let is_placeholder = crate::scanners::steam::is_steam_placeholder_title(&game.title)
+                || folder_fallback
+                    .as_deref()
+                    .map(|f| f.eq_ignore_ascii_case(&game.title))
+                    .unwrap_or(false);
+            if is_placeholder && !official.eq_ignore_ascii_case(&game.title) {
+                let _ = db.update_game_title(&game.id, official);
+            }
+        }
     }
 
     // Prefer SteamGridDB artwork if available (highest visual fidelity for launchers)

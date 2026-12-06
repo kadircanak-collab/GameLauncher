@@ -276,7 +276,7 @@ pub fn extract_vdf_library_paths(content: &str) -> Vec<String> {
 
 pub fn parse_acf_manifest(content: &str, steamapps_dir: &Path) -> Option<DiscoveredGame> {
     let appid = extract_vdf_field(content, "appid")?;
-    let name = extract_vdf_field(content, "name")?;
+    let raw_name = extract_vdf_field(content, "name")?;
     let installdir = extract_vdf_field(content, "installdir")?;
 
     // Steam StateFlags bit 4 (0x04) = StateFullyInstalled. Skip queued/uninstalled/incomplete manifests!
@@ -290,6 +290,14 @@ pub fn parse_acf_manifest(content: &str, steamapps_dir: &Path) -> Option<Discove
     if IGNORED_STEAM_APPIDS.contains(&appid.as_str()) {
         return None;
     }
+
+    let cleaned_name = clean_steam_title(&raw_name);
+    let name = if cleaned_name.is_empty() || is_steam_placeholder_title(&cleaned_name) {
+        crate::scanners::epic::beautify_folder_title(&installdir)
+    } else {
+        cleaned_name
+    };
+
     let name_lower = name.to_lowercase();
     if name_lower.contains("steamworks common redistributables")
         || name_lower.starts_with("proton ")
@@ -340,6 +348,23 @@ pub fn parse_acf_manifest(content: &str, steamapps_dir: &Path) -> Option<Discove
         },
         initial_metadata: Some(metadata),
     })
+}
+
+pub fn is_steam_placeholder_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    if let Some(rest) = lower.strip_prefix("appid_") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+pub fn clean_steam_title(raw: &str) -> String {
+    raw.trim()
+        .replace('™', "")
+        .replace('®', "")
+        .replace("  ", " ")
+        .trim()
+        .to_string()
 }
 
 fn extract_vdf_field(content: &str, key: &str) -> Option<String> {
@@ -398,6 +423,23 @@ mod tests {
         assert_eq!(g.input.external_id.as_deref(), Some("1091500"));
         assert_eq!(g.input.disk_size_bytes, Some(72345678901));
         assert!(g.initial_metadata.unwrap().cover_url.unwrap().contains("1091500"));
+    }
+
+    #[test]
+    fn test_replaces_appid_placeholder_title() {
+        let sample = r#"
+        "AppState"
+        {
+            "appid" "221380"
+            "name" "appid_221380"
+            "installdir" "Age2HD"
+            "StateFlags" "4"
+        }
+        "#;
+        let g = parse_acf_manifest(sample, Path::new(r"E:\SteamLibrary\steamapps")).unwrap();
+        assert_eq!(g.input.title, "Age 2 HD");
+        assert!(is_steam_placeholder_title("appid_221380"));
+        assert!(!is_steam_placeholder_title("Age of Empires II"));
     }
 
     #[test]

@@ -258,16 +258,17 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
           try {
             const delta = await api.quickSyncNewGames();
             newlyAddedIds = delta.newGameIds;
-            const playtimeUpdated = await api.syncPlatformPlaytimes().catch(() => 0);
-            if (delta.addedCount > 0 || delta.uninstalledCount > 0 || playtimeUpdated > 0) {
-              const freshGames = await api.listGames(false);
-              set({ games: freshGames });
-              if (delta.addedCount > 0) {
-                get().showToast(
-                  "info",
-                  `${delta.addedCount} yeni oyun önbelleğe eklendi.`
-                );
-              }
+            await api.syncPlatformPlaytimes().catch(() => 0);
+            const [freshGames, freshCandidates] = await Promise.all([
+              api.listGames(false),
+              api.listScanCandidates("pending"),
+            ]);
+            set({ games: freshGames, candidates: freshCandidates });
+            if (delta.addedCount > 0) {
+              get().showToast(
+                "info",
+                `${delta.addedCount} yeni oyun önbelleğe eklendi.`
+              );
             }
           } catch {
             // ignore delta errors

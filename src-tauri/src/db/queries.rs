@@ -153,6 +153,20 @@ impl Database {
         };
 
         if let Some(id) = existing_id {
+            // Check if a Steam `appid_*` placeholder title is being upgraded so we re-trigger metadata enrichment once
+            let was_steam_placeholder: bool = if input.source == "steam" {
+                conn.query_row(
+                    "SELECT title FROM games WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .map(|t| crate::scanners::steam::is_steam_placeholder_title(&t))
+                .unwrap_or(false)
+            } else {
+                false
+            };
+
             // Merge carefully without erasing existing installed status or higher playtime,
             // and never overwrite an installed Uplay/Steam launch_uri with an uninstalled cloud sync!
             conn.execute(
@@ -186,6 +200,12 @@ impl Database {
                 ],
             )
             .map_err(|e| e.to_string())?;
+            if was_steam_placeholder {
+                let _ = conn.execute(
+                    "UPDATE game_metadata SET updated_at = NULL WHERE game_id = ?1",
+                    params![id],
+                );
+            }
             return Ok((id, false));
         }
 
@@ -899,26 +919,191 @@ impl Database {
         Ok(rows)
     }
 
-    /// Removes legacy generic 'custom' games or pending candidates whose path equals
-    /// or is a child of a dedicated platform game's install path (e.g. old 'Content' or 'Live').
+    /// Removes legacy generic 'custom' games or pending candidates whose path equals,
+    /// is a child of, or is a parent container of a dedicated platform game's install path
+    /// (e.g. old 'Content', 'Live', or 'E:\EpicGames' pointing to 'E:\EpicGames\GodofWarRagnarok').
     pub fn cleanup_misnamed_custom_under_path(&self, install_path: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
-        let clean = install_path.trim_end_matches(['\\', '/']).to_lowercase();
+        let clean = install_path
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if clean.is_empty() {
+            return Ok(());
+        }
         let prefix = format!("{clean}\\%");
 
         conn.execute(
-            "DELETE FROM games WHERE source = 'custom' AND (lower(install_path) = ?1 OR lower(install_path) LIKE ?2)",
+            "DELETE FROM games WHERE source = 'custom' AND (lower(rtrim(install_path, '\\/')) = ?1 OR lower(install_path) LIKE ?2)",
             params![clean, prefix],
         )
         .map_err(|e| e.to_string())?;
 
-        conn.execute(
-            "DELETE FROM scan_candidates WHERE lower(folder_path) = ?1 OR lower(folder_path) LIKE ?2",
-            params![clean, prefix],
-        )
-        .map_err(|e| e.to_string())?;
+        // Delete candidates that match, are nested inside, OR are parent folders of this install_path
+        let mut stmt = conn
+            .prepare("SELECT id, folder_path FROM scan_candidates")
+            .map_err(|e| e.to_string())?;
+        let cand_rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (cid, fp) in cand_rows {
+            let cf = fp
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase();
+            if cf == clean
+                || cf.starts_with(&format!("{clean}\\"))
+                || clean.starts_with(&format!("{cf}\\"))
+            {
+                let _ = conn.execute("DELETE FROM scan_candidates WHERE id = ?1", params![cid]);
+            }
+        }
 
         Ok(())
+    }
+
+    /// Updates a game's title & normalized_title (e.g. when repairing a Steam `appid_221380`
+    /// placeholder with the official Steam Store title).
+    pub fn update_game_title(&self, game_id: &str, new_title: &str) -> Result<(), String> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let norm = normalize_title(trimmed);
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            "UPDATE games SET title = ?2, normalized_title = ?3 WHERE id = ?1",
+            params![game_id, trimmed, norm],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Self-heals the local database on startup/scan by removing previously misdetected non-game
+    /// installed entries (Epic Online Services, Bonus Content / no-exe Epic folders, Xbox DLCs)
+    /// and pruning stale/blacklisted/container `scan_candidates` (like `E:\EpicGames -> GoWR.exe`).
+    pub fn cleanup_invalid_library_and_candidates(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let mut removed = 0usize;
+
+        // 1. Prune invalid installed Epic entries (EOS, BonusContent, incomplete no-exe folders)
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, install_path, executable_path FROM games WHERE source = 'epic' AND is_installed = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let epic_rows: Vec<(String, String, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (id, title, install_path, exe_path) in epic_rows {
+            let exe_str = exe_path.as_deref().unwrap_or("").trim().to_lowercase();
+            let path_str = install_path.as_deref().unwrap_or("").trim().to_lowercase();
+            let invalid_exe = exe_str.is_empty()
+                || exe_str.contains("eosoverlay")
+                || exe_str.contains("epicgameslauncher")
+                || exe_str.ends_with("here.bat");
+            let invalid_name = crate::scanners::epic::is_epic_non_game_name(&title)
+                || path_str.contains("\\epic online services")
+                || path_str.contains("bonuscontent");
+            if invalid_exe || invalid_name {
+                if conn
+                    .execute("DELETE FROM games WHERE id = ?1", params![id])
+                    .is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+
+        // 2. Prune invalid installed Xbox DLC entries (MicrosoftGame.config with MainPackageDependency / no ExecutableList)
+        let mut stmt = conn
+            .prepare("SELECT id, install_path FROM games WHERE source = 'xbox' AND is_installed = 1 AND install_path IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let xbox_rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (id, path_str) in xbox_rows {
+            if crate::scanners::xbox::is_xbox_dlc_install_dir(std::path::Path::new(&path_str)) {
+                if conn
+                    .execute("DELETE FROM games WHERE id = ?1", params![id])
+                    .is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+
+        // 3. Prune stale, blacklisted, container, or already-covered `scan_candidates`
+        let mut stmt = conn
+            .prepare("SELECT install_path FROM games WHERE install_path IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let known_paths: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|p| {
+                p.trim()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_lowercase()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        drop(stmt);
+
+        let mut stmt = conn
+            .prepare("SELECT id, folder_path, executable_path FROM scan_candidates")
+            .map_err(|e| e.to_string())?;
+        let cand_rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (cid, folder_path, exe_path) in cand_rows {
+            let norm_folder = folder_path
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase();
+            let fp = std::path::Path::new(&folder_path);
+            let ep = std::path::Path::new(&exe_path);
+
+            let overlaps_known = known_paths.iter().any(|k| {
+                norm_folder == *k
+                    || norm_folder.starts_with(&format!("{k}\\"))
+                    || k.starts_with(&format!("{norm_folder}\\"))
+            });
+            let bad_folder = crate::scanners::generic::is_container_or_blacklisted_folder(fp)
+                || crate::scanners::generic::is_excluded_exe_path(ep)
+                || !fp.is_dir();
+
+            if overlaps_known || bad_folder {
+                if conn
+                    .execute("DELETE FROM scan_candidates WHERE id = ?1", params![cid])
+                    .is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+
+        Ok(removed)
     }
 
     pub fn upsert_account(&self, account: &ConnectedAccount) -> Result<(), String> {
@@ -1041,5 +1226,77 @@ mod tests {
         assert!(game.is_installed);
         assert_eq!(game.playtime_seconds, 7200);
         assert_eq!(game.disk_size_bytes, Some(50_000_000_000));
+    }
+
+    #[test]
+    fn test_cleanup_invalid_library_and_candidates() {
+        let db = Database::init_in_memory().unwrap();
+
+        // Real installed Epic game
+        db.upsert_game(&NewGameInput {
+            title: "God of War Ragnarök".into(),
+            source: "epic".into(),
+            external_id: Some("456afef39a4c4cbbb6b17e92201443d7".into()),
+            install_path: Some(r"E:\EpicGames\GodofWarRagnarok".into()),
+            executable_path: Some(r"E:\EpicGames\GodofWarRagnarok\GoWR.exe".into()),
+            launch_uri: Some("com.epicgames.launcher://apps/456afef39a4c4cbbb6b17e92201443d7".into()),
+            is_installed: true,
+            disk_size_bytes: None,
+            playtime_seconds: 0,
+            last_played_at: None,
+        })
+        .unwrap();
+
+        // Junk Epic entries from older scanner versions
+        db.upsert_game(&NewGameInput {
+            title: "Epic Online Services".into(),
+            source: "epic".into(),
+            external_id: Some("epic online services".into()),
+            install_path: Some(r"C:\Program Files (x86)\Epic Games\Epic Online Services".into()),
+            executable_path: Some(r"C:\Program Files (x86)\Epic Games\Epic Online Services\EOSOverlayRenderer-Win64-Shipping.exe".into()),
+            launch_uri: None,
+            is_installed: true,
+            disk_size_bytes: None,
+            playtime_seconds: 0,
+            last_played_at: None,
+        })
+        .unwrap();
+        db.upsert_game(&NewGameInput {
+            title: "CP 2077Bonus Content".into(),
+            source: "epic".into(),
+            external_id: Some("cp2077bonuscontent".into()),
+            install_path: Some(r"C:\Users\akyil\Epic Games\CP2077BonusContent".into()),
+            executable_path: None,
+            launch_uri: None,
+            is_installed: true,
+            disk_size_bytes: None,
+            playtime_seconds: 0,
+            last_played_at: None,
+        })
+        .unwrap();
+
+        // Stale parent-container candidate `E:\EpicGames` pointing to GoWR.exe
+        db.upsert_scan_candidate(&ScanCandidate {
+            id: Uuid::new_v4().to_string(),
+            detected_title: "Epic Games".into(),
+            folder_path: r"E:\EpicGames".into(),
+            executable_path: r"E:\EpicGames\GodofWarRagnarok\GoWR.exe".into(),
+            engine_hint: "Bağımsız Oyun".into(),
+            signals: vec![],
+            confidence_score: 100,
+            disk_size_bytes: 0,
+            status: "pending".into(),
+        })
+        .unwrap();
+
+        let removed = db.cleanup_invalid_library_and_candidates().unwrap();
+        assert!(removed >= 3);
+
+        let games = db.list_games(true).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "God of War Ragnarök");
+
+        let cands = db.list_scan_candidates(None).unwrap();
+        assert!(cands.is_empty());
     }
 }

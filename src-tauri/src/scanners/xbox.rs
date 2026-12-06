@@ -12,9 +12,10 @@ use winreg::enums::HKEY_LOCAL_MACHINE;
 #[cfg(target_os = "windows")]
 use winreg::RegKey;
 
-/// Dedicated scanner for Xbox App / PC Game Pass / Microsoft Store PC games.
-/// Checks ALL drives for `XboxGames`, `Xbox Games`, `ModifiableWindowsApps`,
-/// official `GamingServices` registry package roots, and depth-2 `MicrosoftGame.config` folders.
+/// Dedicated Playnite-grade scanner for Xbox App / PC Game Pass / Microsoft Store PC games.
+/// Checks official `GamingServices` registry package roots plus `XboxGames` / `Xbox Games` /
+/// `ModifiableWindowsApps` across all drives, while strictly excluding Microsoft GDK DLC/Add-on
+/// packages (`<MainPackageDependency>`, `<AllowedProducts>`, or missing `<ExecutableList>`).
 pub fn scan_xbox_games() -> Vec<DiscoveredGame> {
     scan_xbox_games_with_cache(&HashMap::new())
 }
@@ -38,7 +39,6 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
                             candidate_game_roots.push(pb);
                         }
                     }
-                    // Some GamingServices versions store nested package keys with `Root`
                     for inner_name in sub.enum_keys().flatten() {
                         if let Ok(inner) = sub.open_subkey(&inner_name) {
                             if let Ok(p) = inner.get_value::<String, _>("Root") {
@@ -54,8 +54,7 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
         }
     }
 
-    // 2. Scan ALL drives for `XboxGames`, `Xbox Games`, `Program Files\ModifiableWindowsApps`,
-    //    plus any top-level custom folder containing `MicrosoftGame.config`
+    // 2. Scan ALL drives for `XboxGames`, `Xbox Games`, `Program Files\ModifiableWindowsApps`
     for drive in list_available_drives() {
         let root = PathBuf::from(&drive);
         for container in [
@@ -113,6 +112,12 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
             continue;
         }
 
+        // Microsoft GDK / Playnite DLC exclusion rule:
+        // Never treat DLC / Add-on packages as standalone games (even if they contain `gamelaunchhelper.exe`).
+        if is_xbox_dlc_manifest(mgc_xml.as_deref(), appx_xml.as_deref()) {
+            continue;
+        }
+
         let effective_folder_name = effective_root
             .file_name()
             .and_then(|s| s.to_str())
@@ -129,8 +134,8 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
             .and_then(parse_mgc_identity)
             .unwrap_or_else(|| effective_folder_name.to_lowercase());
 
-        // Prefer gamelaunchhelper.exe (official Xbox/Store license-aware stub),
-        // otherwise use the Executable specified inside MicrosoftGame.config
+        // Prefer gamelaunchhelper.exe (official Xbox/Store license-aware stub) ONLY AFTER confirming
+        // the package is a real playable base game with an executable entry above.
         let helper = content_dir.join("gamelaunchhelper.exe");
         let exe_path = if helper.exists() {
             Some(helper.to_string_lossy().to_string())
@@ -172,6 +177,52 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
     }
 
     results
+}
+
+/// Checks on disk whether an already-stored Xbox install directory is actually a DLC / Add-on
+/// package (used by startup DB self-healing to purge stale DLC rows from earlier versions).
+pub fn is_xbox_dlc_install_dir(install_path: &Path) -> bool {
+    let content_dir = if install_path.join("Content").is_dir() {
+        install_path.join("Content")
+    } else {
+        install_path.to_path_buf()
+    };
+    let mgc_xml = fs::read_to_string(content_dir.join("MicrosoftGame.config")).ok();
+    let appx_xml = fs::read_to_string(content_dir.join("appxmanifest.xml"))
+        .or_else(|_| fs::read_to_string(content_dir.join("AppxManifest.xml")))
+        .ok();
+    if mgc_xml.is_none() && appx_xml.is_none() {
+        return false;
+    }
+    is_xbox_dlc_manifest(mgc_xml.as_deref(), appx_xml.as_deref())
+}
+
+/// Authoritative Microsoft GDK & UWP DLC / Add-On check:
+/// - GDK DLCs declare `<MainPackageDependency ...>` and/or `<AllowedProducts>` and have NO `<ExecutableList>`.
+/// - UWP DLCs declare `<uap3:MainPackageDependency ...>` or have NO `<Applications>` executable entry.
+pub fn is_xbox_dlc_manifest(mgc_xml: Option<&str>, appx_xml: Option<&str>) -> bool {
+    if let Some(mgc) = mgc_xml {
+        if mgc.contains("MainPackageDependency") || mgc.contains("<AllowedProducts") {
+            return true;
+        }
+        let has_executable = mgc.contains("<ExecutableList") && mgc.contains("<Executable");
+        if !has_executable {
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(appx) = appx_xml {
+        if appx.contains("MainPackageDependency") {
+            return true;
+        }
+        let has_app = appx.contains("<Applications") && appx.contains("Executable=");
+        if !has_app {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn parse_mgc_display_name(xml: &str) -> Option<String> {
@@ -218,11 +269,27 @@ mod tests {
 
     #[test]
     fn test_parse_mgc_display_name() {
-        let sample = r#"<Game><Identity Name="SystemEraSoftworks.29415440E1269" /><ShellVisuals DefaultDisplayName="ASTRONEER" /></Game>"#;
+        let sample = r#"<Game><Identity Name="SystemEraSoftworks.29415440E1269" /><ExecutableList><Executable Name="Astro.exe" Id="Game" /></ExecutableList><ShellVisuals DefaultDisplayName="ASTRONEER" /></Game>"#;
         assert_eq!(parse_mgc_display_name(sample).as_deref(), Some("ASTRONEER"));
         assert_eq!(
             parse_mgc_identity(sample).as_deref(),
             Some("SystemEraSoftworks.29415440E1269")
         );
+        assert!(!is_xbox_dlc_manifest(Some(sample), None));
+    }
+
+    #[test]
+    fn test_rejects_xbox_dlc_manifest() {
+        let dlc_xml = r#"
+        <Game configVersion="1">
+            <Identity Name="Microsoft.PDLC01" Publisher="CN=Microsoft" Version="1.0.0.0"/>
+            <ShellVisuals DefaultDisplayName="Age Of Mythology: Retold - China" />
+            <AllowedProducts><AllowedProduct>9NPKGVXPFRSX</AllowedProduct></AllowedProducts>
+            <DesktopRegistration>
+                <MainPackageDependency Name="Microsoft.AthensStandardEdition" />
+            </DesktopRegistration>
+        </Game>
+        "#;
+        assert!(is_xbox_dlc_manifest(Some(dlc_xml), None));
     }
 }
