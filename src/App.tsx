@@ -23,6 +23,7 @@ export function App() {
     toast,
     clearToast,
     bootstrap,
+    quickSyncLibrary,
     setRunningGame,
     setUpdateProgress,
     upsertLocalGame,
@@ -53,13 +54,23 @@ export function App() {
       setUpdateProgress(ev.payload);
     });
 
+    let lastFocusSync = Date.now();
+    const handleWindowFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusSync < 15_000) return;
+      lastFocusSync = now;
+      quickSyncLibrary().catch(() => {});
+    };
+    window.addEventListener("focus", handleWindowFocus);
+
     return () => {
+      window.removeEventListener("focus", handleWindowFocus);
       unlistenStart.then((f) => f()).catch(() => {});
       unlistenEnd.then((f) => f()).catch(() => {});
       unlistenMeta.then((f) => f()).catch(() => {});
       unlistenUpdate.then((f) => f()).catch(() => {});
     };
-  }, [isTauriRuntime, bootstrap, setRunningGame, setUpdateProgress, upsertLocalGame, refreshGames, syncPlatformPlaytimes]);
+  }, [isTauriRuntime, bootstrap, quickSyncLibrary, setRunningGame, setUpdateProgress, upsertLocalGame, refreshGames, syncPlatformPlaytimes]);
 
   const selectedGame = useMemo(
     () => games.find((g) => g.id === selectedGameId) ?? null,

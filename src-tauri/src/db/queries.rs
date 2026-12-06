@@ -484,8 +484,113 @@ impl Database {
         Ok(map)
     }
 
-    /// Checks installed games whose `install_path` (or non-Steam `executable_path`) no longer exists on disk
-    /// and flips `is_installed = 0` so uninstalled games never appear in the Installed / Recent shelves.
+    /// Authoritatively reconciles SQLite against the fresh set of installed game IDs returned by
+    /// all platform scanners (`steam`, `epic`, `gog`, `xbox`, `riot`, `ubisoft`, `ea`, `battlenet`).
+    ///
+    /// Industry-standard (Playnite / Heroic) behavior:
+    /// - Never relies solely on `Path::is_dir()` for managed platforms (which gets fooled by leftover
+    ///   mod/save folders after Steam/Epic/Xbox uninstalls!).
+    /// - If a managed platform has a connected cloud account in `accounts`, uninstalled games stay
+    ///   in the library with `is_installed = 0` and cleared `install_path` / `executable_path` / `disk_size_bytes`.
+    /// - If NO cloud account is connected for that platform (local-only library), uninstalled games
+    ///   are removed cleanly from `games` WITHOUT adding them to `dismissed_games` (so reinstalling
+    ///   them later restores them automatically).
+    /// - For `custom` games, checks that both `install_path` and `executable_path` still exist on disk.
+    pub fn reconcile_removed_installs(
+        &self,
+        active_installed_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+
+        let mut acc_stmt = conn
+            .prepare("SELECT provider FROM accounts")
+            .map_err(|e| e.to_string())?;
+        let connected_providers: std::collections::HashSet<String> = acc_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|p| p.to_lowercase())
+            .collect();
+        drop(acc_stmt);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source, install_path, executable_path, is_installed, disk_size_bytes FROM games",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String, Option<String>, Option<String>, i64, Option<i64>)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut changed = 0usize;
+        for (id, source, install_path, executable_path, is_installed, disk_size_bytes) in rows {
+            let src_lower = source.to_lowercase();
+
+            if src_lower == "custom" {
+                let folder_missing = match install_path.as_deref().map(str::trim) {
+                    Some(p) if !p.is_empty() => !std::path::Path::new(p).is_dir(),
+                    _ => true,
+                };
+                let exe_missing = match executable_path.as_deref().map(str::trim) {
+                    Some(e) if !e.is_empty() => !std::path::Path::new(e).exists(),
+                    _ => false,
+                };
+                if folder_missing || exe_missing {
+                    conn.execute("DELETE FROM games WHERE id = ?1", params![id])
+                        .map_err(|e| e.to_string())?;
+                    changed += 1;
+                }
+                continue;
+            }
+
+            // Managed platform game (`steam`, `epic`, `gog`, `xbox`, `riot`, `ubisoft`, `ea`, `battlenet`)
+            if active_installed_ids.contains(&id) {
+                continue;
+            }
+
+            let has_cloud_account = connected_providers.contains(&src_lower);
+            if has_cloud_account {
+                // Keep cloud-owned game in library, but mark uninstalled and clear stale local disk size/paths
+                if is_installed != 0
+                    || install_path.is_some()
+                    || executable_path.is_some()
+                    || disk_size_bytes.is_some()
+                {
+                    conn.execute(
+                        "UPDATE games SET is_installed = 0, install_path = NULL, executable_path = NULL, disk_size_bytes = NULL WHERE id = ?1",
+                        params![id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if is_installed != 0 {
+                        changed += 1;
+                    }
+                }
+            } else {
+                // Local-only platform (no cloud account linked): remove uninstalled game cleanly
+                // without marking it dismissed, so reinstalling later adds it right back.
+                conn.execute("DELETE FROM games WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                changed += 1;
+            }
+        }
+
+        Ok(changed)
+    }
+
+    /// Legacy disk-only helper retained for compatibility; delegates to checking missing folders/exes.
+    #[allow(dead_code)]
     pub fn mark_removed_installs_offline(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
         let mut stmt = conn
@@ -515,7 +620,7 @@ impl Database {
 
             if folder_missing || exe_missing {
                 conn.execute(
-                    "UPDATE games SET is_installed = 0 WHERE id = ?1",
+                    "UPDATE games SET is_installed = 0, disk_size_bytes = NULL WHERE id = ?1",
                     params![id],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1298,5 +1403,90 @@ mod tests {
 
         let cands = db.list_scan_candidates(None).unwrap();
         assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn test_reconcile_removed_installs_local_vs_cloud() {
+        let db = Database::init_in_memory().unwrap();
+
+        // Connect ONLY Epic cloud account (Steam has NO cloud account connected)
+        db.upsert_account(&ConnectedAccount {
+            provider: "epic".into(),
+            account_id: "epic_u1".into(),
+            display_name: "Tester".into(),
+            avatar_url: None,
+            connected_at: Utc::now().to_rfc3339(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        // Installed Steam game that stays installed
+        let (steam_kept, _) = db
+            .upsert_game(&NewGameInput {
+                title: "DOOM".into(),
+                source: "steam".into(),
+                external_id: Some("379720".into()),
+                install_path: Some(r"E:\SteamLibrary\steamapps\common\DOOM".into()),
+                executable_path: None,
+                launch_uri: Some("steam://rungameid/379720".into()),
+                is_installed: true,
+                disk_size_bytes: Some(70_000_000_000),
+                playtime_seconds: 0,
+                last_played_at: None,
+            })
+            .unwrap();
+
+        // Uninstalled Steam game (even if leftover folder still exists on disk — not in active set!)
+        let (_steam_removed, _) = db
+            .upsert_game(&NewGameInput {
+                title: "Mount & Blade II: Bannerlord".into(),
+                source: "steam".into(),
+                external_id: Some("261550".into()),
+                install_path: Some(r"E:\SteamLibrary\steamapps\common\Mount & Blade II Bannerlord".into()),
+                executable_path: None,
+                launch_uri: Some("steam://rungameid/261550".into()),
+                is_installed: true,
+                disk_size_bytes: Some(50_000_000_000),
+                playtime_seconds: 0,
+                last_played_at: None,
+            })
+            .unwrap();
+
+        // Uninstalled Epic game (Epic cloud account IS connected -> keep as uninstalled, clear disk size!)
+        let (epic_removed, _) = db
+            .upsert_game(&NewGameInput {
+                title: "Alan Wake 2".into(),
+                source: "epic".into(),
+                external_id: Some("alanwake2".into()),
+                install_path: Some(r"C:\Epic\AlanWake2".into()),
+                executable_path: Some(r"C:\Epic\AlanWake2\AlanWake2.exe".into()),
+                launch_uri: Some("com.epicgames.launcher://apps/alanwake2".into()),
+                is_installed: true,
+                disk_size_bytes: Some(90_000_000_000),
+                playtime_seconds: 3600,
+                last_played_at: None,
+            })
+            .unwrap();
+
+        let mut active = std::collections::HashSet::new();
+        active.insert(steam_kept.clone());
+
+        let changed = db.reconcile_removed_installs(&active).unwrap();
+        assert_eq!(changed, 2);
+
+        let games = db.list_games(true).unwrap();
+        assert_eq!(games.len(), 2);
+
+        // Steam uninstalled game removed cleanly WITHOUT being added to dismissed_games
+        assert!(games.iter().any(|g| g.id == steam_kept && g.is_installed));
+        assert!(!games.iter().any(|g| g.title.contains("Bannerlord")));
+        assert_eq!(db.count_dismissed_games().unwrap(), 0);
+
+        // Cloud-connected Epic game stayed in library as uninstalled with cleared disk size & paths
+        let aw2 = db.get_game(&epic_removed).unwrap().unwrap();
+        assert!(!aw2.is_installed);
+        assert!(aw2.disk_size_bytes.is_none());
+        assert!(aw2.install_path.is_none());
+        assert_eq!(aw2.playtime_seconds, 3600);
     }
 }

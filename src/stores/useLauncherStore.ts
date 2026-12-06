@@ -82,6 +82,7 @@ interface LauncherStore {
   clearToast: () => void;
 
   bootstrap: () => Promise<void>;
+  quickSyncLibrary: () => Promise<void>;
   checkForUpdates: (silent?: boolean) => Promise<UpdateInfo | null>;
   installUpdate: () => Promise<void>;
   refreshGames: () => Promise<void>;
@@ -264,10 +265,20 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
               api.listScanCandidates("pending"),
             ]);
             set({ games: freshGames, candidates: freshCandidates });
-            if (delta.addedCount > 0) {
+            if (delta.addedCount > 0 && delta.uninstalledCount > 0) {
+              get().showToast(
+                "info",
+                `Kütüphane güncellendi: ${delta.addedCount} yeni, ${delta.uninstalledCount} kaldırılan oyun.`
+              );
+            } else if (delta.addedCount > 0) {
               get().showToast(
                 "info",
                 `${delta.addedCount} yeni oyun önbelleğe eklendi.`
+              );
+            } else if (delta.uninstalledCount > 0) {
+              get().showToast(
+                "info",
+                `${delta.uninstalledCount} kaldırılan oyun kütüphaneden güncellendi.`
               );
             }
           } catch {
@@ -513,7 +524,59 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
     }
   },
 
-  checkForUpdates: async (silent = false) => {
+  quickSyncLibrary: async () => {
+    if (get().isScanning) return;
+      try {
+        const delta = await api.quickSyncNewGames();
+        if (delta.addedCount > 0 || delta.uninstalledCount > 0) {
+          const [freshGames, freshCandidates] = await Promise.all([
+            api.listGames(false),
+            api.listScanCandidates("pending"),
+          ]);
+          const selectedId = get().selectedGameId;
+          const stillExists = selectedId
+            ? freshGames.some((g) => g.id === selectedId)
+            : true;
+          set({
+            games: freshGames,
+            candidates: freshCandidates,
+            selectedGameId: stillExists ? selectedId : null,
+          });
+          if (delta.addedCount > 0 && delta.uninstalledCount > 0) {
+            get().showToast(
+              "info",
+              `Kütüphane güncellendi: ${delta.addedCount} yeni, ${delta.uninstalledCount} kaldırılan oyun.`
+            );
+          } else if (delta.addedCount > 0) {
+            get().showToast(
+              "info",
+              `${delta.addedCount} yeni oyun algılandı.`
+            );
+          } else if (delta.uninstalledCount > 0) {
+            get().showToast(
+              "info",
+              `${delta.uninstalledCount} kaldırılan oyun listeden güncellendi.`
+            );
+          }
+          if (delta.newGameIds.length > 0) {
+            try {
+              await api.enrichMissingMetadata(
+                delta.newGameIds.length,
+                false,
+                delta.newGameIds
+              );
+              await get().refreshGames();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore silent focus sync errors
+      }
+    },
+
+    checkForUpdates: async (silent = false) => {
     set({ isCheckingUpdate: true });
     try {
       const info = await api.checkForUpdates();

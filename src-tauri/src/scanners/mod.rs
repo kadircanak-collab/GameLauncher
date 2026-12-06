@@ -36,6 +36,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
     let battlenet_games = battlenet::scan_battlenet_games_with_cache(&known_sizes);
 
     let mut new_game_ids = Vec::new();
+    let mut active_installed_ids: HashSet<String> = HashSet::new();
 
     for discovered in steam_games
         .into_iter()
@@ -57,6 +58,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
         );
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, was_inserted) = db.upsert_game(&discovered.input)?;
+        active_installed_ids.insert(game_id.clone());
         if is_cross_merge {
             let _ = db.merge_uninstalled_duplicate_into(&game_id, &norm_title);
         }
@@ -77,7 +79,9 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
     }
 
     let _ = db.cleanup_invalid_library_and_candidates();
-    let uninstalled_count = db.mark_removed_installs_offline().unwrap_or(0);
+    let uninstalled_count = db
+        .reconcile_removed_installs(&active_installed_ids)
+        .unwrap_or(0);
     let _ = db.sanitize_false_playtime_records();
     let total_games = db.list_games(false)?.len();
 
@@ -116,6 +120,8 @@ pub fn run_full_local_scan(
     let ea_found = ea_games.len();
     let battlenet_found = battlenet_games.len();
 
+    let mut active_installed_ids: HashSet<String> = HashSet::new();
+
     for discovered in steam_games
         .into_iter()
         .chain(epic_games.into_iter())
@@ -142,6 +148,7 @@ pub fn run_full_local_scan(
         );
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, _) = db.upsert_game(&discovered.input)?;
+        active_installed_ids.insert(game_id.clone());
         if is_cross_merge {
             let _ = db.merge_uninstalled_duplicate_into(&game_id, &norm_title);
         }
@@ -151,7 +158,7 @@ pub fn run_full_local_scan(
     }
 
     let _ = db.cleanup_invalid_library_and_candidates();
-    let _ = db.mark_removed_installs_offline();
+    let _ = db.reconcile_removed_installs(&active_installed_ids);
 
     let known_paths: HashSet<String> = db
         .known_install_paths()?
