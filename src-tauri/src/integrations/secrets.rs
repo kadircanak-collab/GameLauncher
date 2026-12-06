@@ -16,6 +16,11 @@ pub const KEY_EPIC_ACCESS_TOKEN: &str = "epic_access_token";
 pub const KEY_EPIC_REFRESH_TOKEN: &str = "epic_refresh_token";
 pub const KEY_GOG_ACCESS_TOKEN: &str = "gog_access_token";
 pub const KEY_GOG_REFRESH_TOKEN: &str = "gog_refresh_token";
+pub const KEY_XBOX_ACCESS_TOKEN: &str = "xbox_access_token";
+pub const KEY_XBOX_REFRESH_TOKEN: &str = "xbox_refresh_token";
+pub const KEY_XBOX_XSTS_JSON: &str = "xbox_xsts_json";
+pub const KEY_EA_ACCESS_TOKEN: &str = "ea_access_token";
+pub const KEY_ITCH_API_KEY: &str = "itch_api_key";
 
 fn part_key(key: &str, idx: usize) -> String {
     format!("{key}__p{idx}")

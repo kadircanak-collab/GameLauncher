@@ -1,5 +1,10 @@
+pub mod battlenet_api;
+pub mod ea_api;
 pub mod epic_api;
 pub mod gog_api;
+pub mod itch_api;
 pub mod oauth_window;
 pub mod secrets;
 pub mod steam_api;
+pub mod ubisoft_api;
+pub mod xbox_api;

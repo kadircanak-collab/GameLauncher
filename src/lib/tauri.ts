@@ -113,6 +113,23 @@ export const api = {
   connectSyncGog: (codeOrUrl?: string) =>
     invoke<SyncSummary>("connect_sync_gog", { codeOrUrl }),
 
+  loginXboxOAuth: () => invoke<SyncSummary>("login_xbox_oauth"),
+
+  connectSyncXbox: (authorizationCode?: string) =>
+    invoke<SyncSummary>("connect_sync_xbox", { authorizationCode }),
+
+  loginEaOAuth: () => invoke<SyncSummary>("login_ea_oauth"),
+
+  connectSyncEa: (accessToken?: string) =>
+    invoke<SyncSummary>("connect_sync_ea", { accessToken }),
+
+  connectSyncUbisoft: () => invoke<SyncSummary>("connect_sync_ubisoft"),
+
+  loginBattlenetOAuth: () => invoke<SyncSummary>("login_battlenet_oauth"),
+
+  connectSyncItch: (apiKey?: string) =>
+    invoke<SyncSummary>("connect_sync_itch", { apiKey }),
+
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
 
   getJustUpdatedVersion: () => invoke<string | null>("get_just_updated_version"),

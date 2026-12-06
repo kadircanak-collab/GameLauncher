@@ -162,6 +162,9 @@ pub struct SecretStatus {
     pub igdb_client_secret: bool,
     pub epic_connected: bool,
     pub gog_connected: bool,
+    pub xbox_connected: bool,
+    pub ea_connected: bool,
+    pub itch_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

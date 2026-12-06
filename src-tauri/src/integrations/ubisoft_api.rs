@@ -1,0 +1,585 @@
+use crate::db::models::{ConnectedAccount, GameMetadata, NewGameInput, SyncSummary};
+use crate::db::Database;
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+#[cfg(target_os = "windows")]
+use winreg::enums::HKEY_LOCAL_MACHINE;
+#[cfg(target_os = "windows")]
+use winreg::RegKey;
+
+const UBISOFT_ASSET_BASE: &str =
+    "https://ubistatic3-a.akamaihd.net/orbit/uplay_launcher_3_0/assets/";
+
+#[derive(Debug, Clone)]
+pub struct UplayCacheEntry {
+    pub uplay_id: u32,
+    pub install_id: u32,
+    pub game_info_yaml: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedUplayProduct {
+    pub uplay_id: u32,
+    pub name: String,
+    pub thumb_image: Option<String>,
+    pub background_image: Option<String>,
+    pub logo_image: Option<String>,
+    pub is_ulc: bool,
+    pub has_third_party_platform: bool,
+    pub has_start_game: bool,
+    pub addon_ids: Vec<u32>,
+}
+
+/// Playnite-standard (`UplayLibrary`) Ubisoft Connect account library sync:
+/// Reads the authenticated Ubisoft Connect desktop client's local protobuf+YAML cache
+/// (`cache\configuration\configurations`) with zero passwords, zero CAPTCHAs, and full
+/// support for `localizations.default` key resolution + DLC/ULC filtering.
+pub fn connect_and_sync_ubisoft(db: &Database) -> Result<SyncSummary, String> {
+    let config_path = find_ubisoft_configurations_file().ok_or_else(|| {
+        "Ubisoft Connect kütüphane önbelleği bulunamadı. Lütfen Ubisoft Connect masaüstü uygulamasını en az bir kez açıp giriş yapın.".to_string()
+    })?;
+
+    let bytes = fs::read(&config_path)
+        .map_err(|e| format!("Ubisoft yapılandırma önbelleği okunamadı: {e}"))?;
+    let raw_entries = parse_uplay_configurations_protobuf(&bytes);
+    if raw_entries.is_empty() {
+        return Err(
+            "Ubisoft Connect önbelleğinde oyun kaydı bulunamadı. Lütfen Ubisoft Connect'i açıp kütüphanenizin yüklenmesini bekleyin."
+                .into(),
+        );
+    }
+
+    let parsed_products: Vec<ParsedUplayProduct> = raw_entries
+        .iter()
+        .filter_map(|e| parse_uplay_product_yaml(e.uplay_id, &e.game_info_yaml))
+        .collect();
+
+    // Collect all addon/DLC IDs referenced by parent games (exact Playnite UplayLibrary rule)
+    let mut dlcs_to_ignore: HashSet<u32> = HashSet::new();
+    for prod in &parsed_products {
+        for &aid in &prod.addon_ids {
+            dlcs_to_ignore.insert(aid);
+        }
+        if prod.is_ulc {
+            dlcs_to_ignore.insert(prod.uplay_id);
+        }
+    }
+
+    let mut fetched = 0usize;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut kept_ids = HashSet::new();
+    let mut seen_uplay_ids = HashSet::new();
+
+    for prod in parsed_products {
+        if prod.is_ulc
+            || prod.has_third_party_platform
+            || !prod.has_start_game
+            || dlcs_to_ignore.contains(&prod.uplay_id)
+        {
+            continue;
+        }
+        let title = clean_ubisoft_title(&prod.name);
+        if title.is_empty() || is_ubisoft_non_game_title(&title) {
+            continue;
+        }
+        if !seen_uplay_ids.insert(prod.uplay_id) {
+            continue;
+        }
+
+        let ext_id = prod.uplay_id.to_string();
+        let input = NewGameInput {
+            title,
+            source: "ubisoft".into(),
+            external_id: Some(ext_id.clone()),
+            install_path: None,
+            executable_path: None,
+            launch_uri: Some(format!("uplay://launch/{ext_id}/0")),
+            is_installed: false,
+            disk_size_bytes: None,
+            playtime_seconds: 0,
+            last_played_at: None,
+        };
+
+        if db.is_game_dismissed(&input).unwrap_or(false) {
+            continue;
+        }
+
+        fetched += 1;
+        let (game_id, inserted) = db.upsert_game(&input)?;
+        kept_ids.insert(game_id.clone());
+
+        if inserted {
+            added += 1;
+        } else {
+            updated += 1;
+        }
+
+        let cover_url = prod.thumb_image.map(|f| build_asset_url(&f));
+        let hero_url = prod.background_image.map(|f| build_asset_url(&f));
+        let logo_url = prod.logo_image.map(|f| build_asset_url(&f));
+
+        if cover_url.is_some() || hero_url.is_some() || logo_url.is_some() {
+            let _ = db.upsert_initial_metadata(
+                &game_id,
+                &GameMetadata {
+                    cover_url,
+                    hero_url,
+                    logo_url,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    if fetched > 0 {
+        let _ = db.purge_uninstalled_source_except("ubisoft", &kept_ids);
+    }
+
+    let account_id = detect_ubisoft_profile_id().unwrap_or_else(|| "ubisoft_local".into());
+    let now = Utc::now().to_rfc3339();
+    db.upsert_account(&ConnectedAccount {
+        provider: "ubisoft".into(),
+        account_id,
+        display_name: "Ubisoft Connect (Yerel İstemci)".into(),
+        avatar_url: None,
+        connected_at: now.clone(),
+        last_synced_at: Some(now),
+    })?;
+
+    Ok(SyncSummary {
+        provider: "ubisoft".into(),
+        games_fetched: fetched,
+        games_added: added,
+        games_updated: updated,
+    })
+}
+
+fn find_ubisoft_configurations_file() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app)
+                .join("Ubisoft Game Launcher")
+                .join("cache")
+                .join("configuration")
+                .join("configurations"),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for reg_path in [
+            r"SOFTWARE\WOW6432Node\Ubisoft\Launcher",
+            r"SOFTWARE\Ubisoft\Launcher",
+        ] {
+            if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(reg_path) {
+                if let Ok(dir) = key.get_value::<String, _>("InstallDir") {
+                    candidates.push(
+                        PathBuf::from(dir.trim().trim_matches('"'))
+                            .join("cache")
+                            .join("configuration")
+                            .join("configurations"),
+                    );
+                }
+            }
+        }
+    }
+
+    candidates.push(PathBuf::from(
+        r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\cache\configuration\configurations",
+    ));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\Ubisoft\Ubisoft Game Launcher\cache\configuration\configurations",
+    ));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn detect_ubisoft_profile_id() -> Option<String> {
+    let local_app = std::env::var("LOCALAPPDATA").ok()?;
+    let ownership_dir = PathBuf::from(local_app)
+        .join("Ubisoft Game Launcher")
+        .join("cache")
+        .join("ownership");
+    let entries = fs::read_dir(ownership_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if stem.len() >= 16 && stem.contains('-') {
+                    return Some(stem.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Zero-dependency protobuf wire decoder for Ubisoft Connect's `UplayCacheGameCollection`:
+/// `message UplayCacheGameCollection { repeated UplayCacheGame games = 1; }`
+/// `message UplayCacheGame { uint32 uplay_id = 1; uint32 install_id = 2; string game_info = 3; }`
+pub fn parse_uplay_configurations_protobuf(data: &[u8]) -> Vec<UplayCacheEntry> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < data.len() {
+        let Some((tag, next)) = read_varint(data, pos) else {
+            break;
+        };
+        pos = next;
+        let field = tag >> 3;
+        let wire_type = tag & 0x07;
+
+        match wire_type {
+            0 => {
+                let Some((_, np)) = read_varint(data, pos) else {
+                    break;
+                };
+                pos = np;
+            }
+            1 => {
+                if pos + 8 > data.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some((len, np)) = read_varint(data, pos) else {
+                    break;
+                };
+                let len = len as usize;
+                if np + len > data.len() {
+                    break;
+                }
+                let slice = &data[np..np + len];
+                pos = np + len;
+                if field == 1 {
+                    if let Some(entry) = parse_uplay_game_msg(slice) {
+                        out.push(entry);
+                    }
+                }
+            }
+            5 => {
+                if pos + 4 > data.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+
+    out
+}
+
+fn parse_uplay_game_msg(buf: &[u8]) -> Option<UplayCacheEntry> {
+    let mut pos = 0usize;
+    let mut uplay_id = 0u32;
+    let mut install_id = 0u32;
+    let mut game_info_yaml = String::new();
+
+    while pos < buf.len() {
+        let (tag, next) = read_varint(buf, pos)?;
+        pos = next;
+        let field = tag >> 3;
+        let wire_type = tag & 0x07;
+
+        match wire_type {
+            0 => {
+                let (v, np) = read_varint(buf, pos)?;
+                pos = np;
+                if field == 1 {
+                    uplay_id = v as u32;
+                } else if field == 2 {
+                    install_id = v as u32;
+                }
+            }
+            1 => {
+                if pos + 8 > buf.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let (len, np) = read_varint(buf, pos)?;
+                let len = len as usize;
+                if np + len > buf.len() {
+                    break;
+                }
+                let slice = &buf[np..np + len];
+                pos = np + len;
+                if field == 3 {
+                    game_info_yaml = String::from_utf8_lossy(slice).into_owned();
+                }
+            }
+            5 => {
+                if pos + 4 > buf.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+
+    if uplay_id == 0 || game_info_yaml.is_empty() {
+        None
+    } else {
+        Some(UplayCacheEntry {
+            uplay_id,
+            install_id,
+            game_info_yaml,
+        })
+    }
+}
+
+fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while pos < buf.len() {
+        let b = buf[pos];
+        pos += 1;
+        result |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some((result, pos));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Lightweight parser for Ubisoft Connect's `root:` + `localizations.default:` YAML blocks.
+/// Resolves localization placeholders like `name: l1` or `name: GAMENAME` cleanly.
+pub fn parse_uplay_product_yaml(uplay_id: u32, yaml: &str) -> Option<ParsedUplayProduct> {
+    let mut section = "";
+    let mut sub_section = "";
+    let mut in_default_loc = false;
+    let mut in_addons = false;
+
+    let mut raw_name = String::new();
+    let mut thumb = None::<String>;
+    let mut bg = None::<String>;
+    let mut logo = None::<String>;
+    let mut is_ulc = false;
+    let mut has_third_party_platform = false;
+    let mut has_start_game = false;
+    let mut addon_ids: Vec<u32> = Vec::new();
+    let mut loc_default: HashMap<String, String> = HashMap::new();
+
+    for line in yaml.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed = line.trim();
+
+        if indent == 0 {
+            in_default_loc = false;
+            in_addons = false;
+            sub_section = "";
+            if trimmed.starts_with("root:") {
+                section = "root";
+            } else if trimmed.starts_with("localizations:") {
+                section = "localizations";
+            } else {
+                section = "other";
+            }
+            continue;
+        }
+
+        if section == "root" {
+            if indent == 2 {
+                in_addons = false;
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim();
+                    let val = unquote_yaml(v);
+                    sub_section = match key {
+                        "start_game" => {
+                            has_start_game = true;
+                            "start_game"
+                        }
+                        "addons" => {
+                            in_addons = true;
+                            "addons"
+                        }
+                        "third_party_platform" => {
+                            has_third_party_platform = true;
+                            "third_party_platform"
+                        }
+                        _ => "",
+                    };
+                    match key {
+                        "name" if raw_name.is_empty() && !val.is_empty() => raw_name = val,
+                        "thumb_image" if !val.is_empty() => thumb = Some(val),
+                        "background_image" if !val.is_empty() => bg = Some(val),
+                        "logo_image" if !val.is_empty() => logo = Some(val),
+                        "is_ulc" => {
+                            let lv = val.to_lowercase();
+                            if lv == "yes" || lv == "true" {
+                                is_ulc = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if in_addons && sub_section == "addons" {
+                let cleaned = trimmed.trim_start_matches('-').trim();
+                if let Some((k, v)) = cleaned.split_once(':') {
+                    if k.trim() == "id" {
+                        if let Ok(aid) = unquote_yaml(v).parse::<u32>() {
+                            addon_ids.push(aid);
+                        }
+                    }
+                }
+            }
+        } else if section == "localizations" {
+            if indent == 2 {
+                in_default_loc = trimmed.starts_with("default:");
+            } else if in_default_loc && indent >= 4 {
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_string();
+                    let val = unquote_yaml(v);
+                    if !key.is_empty() && !val.is_empty() {
+                        loc_default.insert(key, val);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_loc = |val: String| -> String {
+        if let Some(mapped) = loc_default.get(&val) {
+            mapped.clone()
+        } else {
+            val
+        }
+    };
+
+    let name = resolve_loc(raw_name);
+    if name.is_empty() {
+        return None;
+    }
+
+    let thumb_image = thumb
+        .map(resolve_loc)
+        .filter(|s| s.contains('.') && !s.contains(' '));
+    let background_image = bg
+        .map(resolve_loc)
+        .filter(|s| s.contains('.') && !s.contains(' '));
+    let logo_image = logo
+        .map(resolve_loc)
+        .filter(|s| s.contains('.') && !s.contains(' '));
+
+    Some(ParsedUplayProduct {
+        uplay_id,
+        name,
+        thumb_image,
+        background_image,
+        logo_image,
+        is_ulc,
+        has_third_party_platform,
+        has_start_game,
+        addon_ids,
+    })
+}
+
+fn unquote_yaml(raw: &str) -> String {
+    let t = raw.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn build_asset_url(filename: &str) -> String {
+    if filename.starts_with("http://") || filename.starts_with("https://") {
+        filename.to_string()
+    } else {
+        format!("{UBISOFT_ASSET_BASE}{filename}")
+    }
+}
+
+fn clean_ubisoft_title(raw: &str) -> String {
+    raw.trim()
+        .replace('™', "")
+        .replace('®', "")
+        .replace("  ", " ")
+        .trim()
+        .to_string()
+}
+
+fn is_ubisoft_non_game_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    lower.is_empty()
+        || lower == "l1"
+        || lower == "gamename"
+        || lower.contains("public test")
+        || lower.contains("test server")
+        || lower.contains("closed beta")
+        || lower.contains("open beta")
+        || lower.contains("technical test")
+        || lower.contains("soundtrack")
+        || lower.contains("artbook")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_uplay_yaml_resolves_localization_keys_and_addons() {
+        let sample = r#"
+version: 2.0
+root:
+  name: l1
+  thumb_image: ed9da50536f11b289121329af97881e1.jpg
+  background_image: f76fdfbd11e9e9252f2dd49dcaa0c4b9.jpg
+  start_game:
+    online:
+      executables:
+        - path:
+            relative: game.exe
+  addons:
+    - id: 999
+      name: DLC Pack
+localizations:
+  default:
+    l1: "Assassin's Creed® Odyssey™"
+"#;
+        let parsed = parse_uplay_product_yaml(5059, sample).unwrap();
+        assert_eq!(clean_ubisoft_title(&parsed.name), "Assassin's Creed Odyssey");
+        assert!(parsed.has_start_game);
+        assert!(!parsed.is_ulc);
+        assert_eq!(parsed.addon_ids, vec![999]);
+        assert_eq!(
+            parsed.thumb_image.as_deref(),
+            Some("ed9da50536f11b289121329af97881e1.jpg")
+        );
+    }
+
+    #[test]
+    fn test_parse_uplay_protobuf_wire() {
+        // Hand-encoded UplayCacheGameCollection with 1 UplayCacheGame { uplay_id=46, install_id=46, game_info="root:\n  name: \"Far Cry 3\"\n" }
+        let yaml = b"root:\n  name: \"Far Cry 3\"\n";
+        let mut inner = vec![0x08, 46, 0x10, 46, 0x1A, yaml.len() as u8];
+        inner.extend_from_slice(yaml);
+        let mut outer = vec![0x0A, inner.len() as u8];
+        outer.extend_from_slice(&inner);
+
+        let entries = parse_uplay_configurations_protobuf(&outer);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].uplay_id, 46);
+        assert!(entries[0].game_info_yaml.contains("Far Cry 3"));
+    }
+}

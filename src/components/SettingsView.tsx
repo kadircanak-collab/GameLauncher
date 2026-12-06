@@ -45,11 +45,17 @@ export function SettingsView() {
 
   const [showSteamAdvanced, setShowSteamAdvanced] = useState(false);
   const [steamApiKey, setSteamApiKey] = useState("");
+  const [itchApiKey, setItchApiKey] = useState("");
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
 
   const steamAccount = accounts.find((a) => a.provider === "steam");
   const epicAccount = accounts.find((a) => a.provider === "epic");
   const gogAccount = accounts.find((a) => a.provider === "gog");
+  const xboxAccount = accounts.find((a) => a.provider === "xbox");
+  const eaAccount = accounts.find((a) => a.provider === "ea");
+  const ubisoftAccount = accounts.find((a) => a.provider === "ubisoft");
+  const battlenetAccount = accounts.find((a) => a.provider === "battlenet");
+  const itchAccount = accounts.find((a) => a.provider === "itch");
 
   async function handleSteamOAuthLogin() {
     setBusyProvider("steam");
@@ -157,10 +163,130 @@ export function SettingsView() {
     }
   }
 
+  async function handleXboxOAuthLogin() {
+    setBusyProvider("xbox");
+    try {
+      const res = await api.loginXboxOAuth();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Xbox / Microsoft bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni) ve resmi oynama süreleri çekildi.`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleXboxResync() {
+    setBusyProvider("xbox");
+    try {
+      const res = await api.connectSyncXbox();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Xbox senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleEaOAuthLogin() {
+    setBusyProvider("ea");
+    try {
+      const res = await api.loginEaOAuth();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `EA App bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleEaResync() {
+    setBusyProvider("ea");
+    try {
+      const res = await api.connectSyncEa();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `EA App senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleUbisoftSync() {
+    setBusyProvider("ubisoft");
+    try {
+      const res = await api.connectSyncUbisoft();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Ubisoft Connect senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleBattlenetOAuthLogin() {
+    setBusyProvider("battlenet");
+    try {
+      const res = await api.loginBattlenetOAuth();
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `Battle.net bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleItchSync() {
+    setBusyProvider("itch");
+    try {
+      const res = await api.connectSyncItch(itchApiKey.trim() || undefined);
+      setItchApiKey("");
+      await Promise.all([refreshAccounts(), refreshGames()]);
+      showToast(
+        "success",
+        `itch.io senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+      );
+      enrichAllMissing(false);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
   async function handleDisconnect(provider: string) {
     try {
       await api.disconnectAccount(provider);
-      await refreshAccounts();
+      await Promise.all([refreshAccounts(), refreshGames()]);
       showToast("info", `${provider.toUpperCase()} bağlantısı ve şifreli jetonlar silindi.`);
     } catch (err) {
       showToast("error", String(err));
@@ -212,9 +338,12 @@ export function SettingsView() {
         <ul className="text-[11.5px] text-[#b4dec8] space-y-1 pl-6 list-disc leading-relaxed">
           <li>
             Girişler doğrudan resmi <code className="text-[#e6edf5]">steamcommunity.com</code>,{" "}
-            <code className="text-[#e6edf5]">epicgames.com</code> ve{" "}
-            <code className="text-[#e6edf5]">auth.gog.com</code> sayfalarında, Tauri IPC erişimi
-            olmayan <strong className="text-[#e6edf5]">gizli (incognito)</strong> pencerede
+            <code className="text-[#e6edf5]">epicgames.com</code>,{" "}
+            <code className="text-[#e6edf5]">auth.gog.com</code>,{" "}
+            <code className="text-[#e6edf5]">login.live.com</code>,{" "}
+            <code className="text-[#e6edf5]">ea.com</code> ve{" "}
+            <code className="text-[#e6edf5]">account.battle.net</code> sayfalarında, Tauri IPC
+            erişimi olmayan <strong className="text-[#e6edf5]">gizli (incognito)</strong> pencerede
             yapılır.
           </li>
           <li>
@@ -466,6 +595,360 @@ export function SettingsView() {
             )}
           </div>
         </div>
+
+        {/* XBOX / MICROSOFT STORE (OAuth2 + XSTS + Playtime) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#6ee787] text-base">Xbox / Game Pass</h2>
+              {xboxAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {xboxAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{xboxAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(xboxAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">Microsoft / Xbox Live OAuth2</strong> ile
+                bağlan; Xbox &amp; PC Game Pass oyun geçmişin ve resmi oynama sürelerin otomatik
+                çekilir.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {xboxAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "xbox"}
+                  onClick={handleXboxResync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "xbox" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("xbox")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "xbox"}
+                onClick={handleXboxOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#134723] hover:bg-[#195c2e] border border-[#22c55e]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "xbox" ? "Xbox Girişi Bekleniyor..." : "Xbox ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* EA APP (OAuth2 + Juno GraphQL) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#ff9c7a] text-base">EA App</h2>
+              {eaAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {eaAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{eaAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(eaAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">EA OAuth2</strong> penceresinde oturum aç;
+                EA App / EA Play kütüphanendeki tüm PC oyunların ve oynama sürelerin senkronize
+                edilir.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {eaAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "ea"}
+                  onClick={handleEaResync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "ea" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  disabled={busyProvider === "ea"}
+                  onClick={handleEaOAuthLogin}
+                  title="Yeniden Giriş Yap"
+                  className="px-2.5 py-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-[#1e2a38] text-[#8ea3b8] hover:text-[#e6edf5] text-xs cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("ea")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "ea"}
+                onClick={handleEaOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#592317] hover:bg-[#6e2b1c] border border-[#ff6b4a]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "ea" ? "EA Girişi Bekleniyor..." : "EA ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* UBISOFT CONNECT (Playnite Local Client Sync — Zero Password!) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#8ab4ff] text-base">Ubisoft Connect</h2>
+              {ubisoftAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {ubisoftAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{ubisoftAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(ubisoftAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Playnite yöntemiyle <strong className="text-[#e6edf5]">şifre veya CAPTCHA olmadan</strong>{" "}
+                Ubisoft Connect istemcisindeki tüm sahip olduğun oyunları (yüklü + yüklü olmayan)
+                anında çeker.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {ubisoftAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "ubisoft"}
+                  onClick={handleUbisoftSync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "ubisoft" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("ubisoft")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "ubisoft"}
+                onClick={handleUbisoftSync}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#182d5c] hover:bg-[#1f3b78] border border-[#4f80ff]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${busyProvider === "ubisoft" ? "animate-spin" : ""}`}
+                />
+                {busyProvider === "ubisoft" ? "Ubisoft Okunuyor..." : "Ubisoft Kütüphanesini Çek"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* BLIZZARD BATTLE.NET (WebView2 Account API) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#5ec8ff] text-base">Battle.net</h2>
+              {battlenetAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {battlenetAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">
+                  {battlenetAccount.displayName}
+                </div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(battlenetAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">account.battle.net</strong> penceresinde
+                giriş yap; Diablo, Warcraft, Overwatch, Call of Duty ve klasik Blizzard oyunların
+                otomatik eklenir.
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {battlenetAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "battlenet"}
+                  onClick={handleBattlenetOAuthLogin}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "battlenet" ? "animate-spin" : ""}`}
+                  />
+                  Yeniden Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("battlenet")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "battlenet"}
+                onClick={handleBattlenetOAuthLogin}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#0e345c] hover:bg-[#13467a] border border-[#00aeff]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "battlenet"
+                  ? "Battle.net Girişi Bekleniyor..."
+                  : "Battle.net ile Güvenli Giriş"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* ITCH.IO (Official API Key) */}
+        <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-[#ff8ca4] text-base">itch.io</h2>
+              {itchAccount && (
+                <span className="text-[11px] text-[#84e652] flex items-center gap-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Bağlı
+                </span>
+              )}
+            </div>
+
+            {itchAccount ? (
+              <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+                <div className="text-xs font-bold text-[#e6edf5]">{itchAccount.displayName}</div>
+                <div className="text-[10.5px] text-[#5f7489]">
+                  Son senkron: {formatRelativeDate(itchAccount.lastSyncedAt)}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#8ea3b8] leading-relaxed">
+                Resmi <strong className="text-[#e6edf5]">itch.io API</strong> ile satın aldığın tüm
+                bağımsız oyunları kapak görselleriyle birlikte senkronize et.
+              </p>
+            )}
+
+            <div className="space-y-1.5">
+              <input
+                type="password"
+                value={itchApiKey}
+                onChange={(e) => setItchApiKey(e.target.value)}
+                placeholder={
+                  secretStatus?.itchConnected
+                    ? "•••••••• (Kayıtlı — değiştirmek için yaz)"
+                    : "itch.io API Key yapıştır"
+                }
+                className="w-full bg-[#0c1015] border border-[#202b38] rounded-md px-2.5 py-1.5 text-xs text-[#e6edf5] placeholder-[#5f7489] focus:outline-none focus:border-[#fa5c5c]"
+              />
+              <button
+                type="button"
+                onClick={() => openUrl("https://itch.io/user/settings/api-keys")}
+                className="text-[10.5px] text-[#ff8ca4] hover:underline inline-flex items-center gap-1 cursor-pointer"
+              >
+                itch.io/user/settings/api-keys <ExternalLink className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex gap-2 pt-2">
+            {itchAccount ? (
+              <>
+                <button
+                  disabled={busyProvider === "itch"}
+                  onClick={handleItchSync}
+                  className="flex-1 py-2 rounded-md text-xs font-semibold steam-install-btn text-white flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyProvider === "itch" ? "animate-spin" : ""}`}
+                  />
+                  Senkronize Et
+                </button>
+                <button
+                  data-sound="remove"
+                  onClick={() => handleDisconnect("itch")}
+                  title="Bağlantıyı Kes"
+                  className="p-2 rounded-md bg-[#131920] border border-[#232f3d] hover:bg-rose-950/60 hover:border-rose-500/40 text-[#8ea3b8] hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <Unlink className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busyProvider === "itch" || (!itchApiKey.trim() && !secretStatus?.itchConnected)}
+                onClick={handleItchSync}
+                className="w-full py-2.5 rounded-md text-xs font-semibold bg-[#591d2e] hover:bg-[#70243a] border border-[#fa5c5c]/40 text-white flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {busyProvider === "itch" ? "itch.io Senkronize Ediliyor..." : "itch.io Bağla & Çek"}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* SteamGridDB & IGDB Metadata Keys */}
@@ -569,7 +1052,7 @@ export function SettingsView() {
               <Download className="w-4 h-4 text-[#3898db]" />
               <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
               <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
-                v{updateInfo?.currentVersion ?? "0.2.8"}
+                v{updateInfo?.currentVersion ?? "0.2.9"}
               </span>
               {updateInfo?.updateAvailable && (
                 <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">

@@ -1,5 +1,8 @@
+use crate::integrations::battlenet_api::BattleNetWebSyncPayload;
+use crate::integrations::ea_api::{EA_LOGIN_URL, EA_TOKEN_URL};
 use crate::integrations::epic_api::EPIC_AUTH_URL;
 use crate::integrations::gog_api::GOG_AUTH_URL;
+use crate::integrations::xbox_api::XBOX_AUTH_URL;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -267,6 +270,282 @@ pub async fn run_gog_oauth_popup(app: AppHandle) -> Result<String, String> {
     Ok(code)
 }
 
+/// Opens an isolated, incognito native WebView popup for official Microsoft / Xbox Live OAuth2 login.
+/// Intercepts the one-time authorization code directly in Rust memory on redirect.
+pub async fn run_xbox_oauth_popup(app: AppHandle) -> Result<String, String> {
+    let (code_tx, code_rx) = oneshot::channel::<String>();
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    let code_tx = Arc::new(Mutex::new(Some(code_tx)));
+    let close_tx = Arc::new(Mutex::new(Some(close_tx)));
+
+    close_existing_popup(&app, "auth-xbox");
+
+    let parsed_url = XBOX_AUTH_URL
+        .parse()
+        .map_err(|e| format!("Xbox OAuth URL hatası: {e}"))?;
+
+    let code_tx_nav = Arc::clone(&code_tx);
+    let popup = WebviewWindowBuilder::new(&app, "auth-xbox", WebviewUrl::External(parsed_url))
+        .title("Xbox / Microsoft ile Güvenli Giriş (OAuth2)")
+        .inner_size(520.0, 720.0)
+        .center()
+        .incognito(true)
+        .on_navigation(move |url| {
+            let s = url.as_str();
+            if s.starts_with("https://login.live.com/oauth20_desktop.srf") {
+                if let Some(q) = url.query() {
+                    let params = parse_query_params(q);
+                    if let Some(code) = params.get("code").cloned().filter(|c| !c.is_empty()) {
+                        if let Some(tx) = code_tx_nav.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(code);
+                        }
+                        return false;
+                    }
+                }
+            }
+            matches!(url.scheme(), "https" | "http")
+        })
+        .build()
+        .map_err(|e| format!("Xbox giriş penceresi açılamadı: {e}"))?;
+
+    let close_ref = Arc::clone(&close_tx);
+    popup.on_window_event(move |ev| {
+        if matches!(ev, WindowEvent::Destroyed) {
+            if let Some(tx) = close_ref.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let code = tokio::select! {
+        res = code_rx => res.map_err(|_| "Xbox yetkilendirme kodu alınamadı.".to_string())?,
+        _ = close_rx => return Err("Xbox giriş penceresi kullanıcı tarafından kapatıldı.".into()),
+        _ = tokio::time::sleep(Duration::from_secs(240)) => {
+            close_existing_popup(&app, "auth-xbox");
+            return Err("Xbox giriş süresi doldu.".into());
+        }
+    };
+
+    close_existing_popup(&app, "auth-xbox");
+    Ok(code)
+}
+
+/// Opens an isolated, incognito native WebView popup for official EA Account login.
+/// Once EA completes sign-in, automatically retrieves the OAuth access token from `accounts.ea.com`
+/// and passes it to our local loopback listener without ever touching the user's password.
+pub async fn run_ea_oauth_popup(app: AppHandle) -> Result<String, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Yerel EA OAuth dinleyicisi başlatılamadı: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let nonce = Uuid::new_v4().to_string();
+
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    let close_tx = Arc::new(Mutex::new(Some(close_tx)));
+
+    close_existing_popup(&app, "auth-ea");
+
+    let parsed_url = EA_LOGIN_URL
+        .parse()
+        .map_err(|e| format!("EA giriş URL hatası: {e}"))?;
+
+    let nonce_for_load = nonce.clone();
+    let token_url_owned = EA_TOKEN_URL.to_string();
+    let popup = WebviewWindowBuilder::new(&app, "auth-ea", WebviewUrl::External(parsed_url))
+        .title("EA App ile Güvenli Giriş (OAuth2)")
+        .inner_size(560.0, 760.0)
+        .center()
+        .incognito(true)
+        .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
+        .on_page_load(move |window, payload| {
+            let url_str = payload.url().as_str();
+            if url_str.starts_with("https://accounts.ea.com/connect/auth")
+                && url_str.contains("ORIGIN_JS_SDK")
+            {
+                let js = format!(
+                    r#"
+                    (function() {{
+                        try {{
+                            var txt = document.body ? document.body.innerText : '';
+                            var data = JSON.parse(txt);
+                            if (data && data.access_token) {{
+                                window.location.replace('http://127.0.0.1:{port}/ea?nonce={nonce_for_load}&token=' + encodeURIComponent(data.access_token));
+                            }}
+                        }} catch (e) {{}}
+                    }})();
+                    "#
+                );
+                let _ = window.eval(&js);
+            } else if (url_str.starts_with("https://www.ea.com/")
+                && !url_str.contains("/login")
+                && !url_str.contains("signin"))
+                || url_str.starts_with("https://myaccount.ea.com/")
+            {
+                // Login succeeded -> request OAuth token via official EA Nucleus session cookie
+                let js = format!("window.location.replace({:?});", token_url_owned);
+                let _ = window.eval(&js);
+            }
+        })
+        .build()
+        .map_err(|e| format!("EA giriş penceresi açılamadı: {e}"))?;
+
+    let close_ref = Arc::clone(&close_tx);
+    popup.on_window_event(move |ev| {
+        if matches!(ev, WindowEvent::Destroyed) {
+            if let Some(tx) = close_ref.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let query_string = tokio::select! {
+        res = wait_single_http_callback(listener) => res?,
+        _ = close_rx => return Err("EA giriş penceresi kullanıcı tarafından kapatıldı.".into()),
+        _ = tokio::time::sleep(Duration::from_secs(240)) => {
+            close_existing_popup(&app, "auth-ea");
+            return Err("EA giriş süresi doldu.".into());
+        }
+    };
+
+    close_existing_popup(&app, "auth-ea");
+
+    let params = parse_query_params(&query_string);
+    if params.get("nonce").map(|s| s.as_str()) != Some(nonce.as_str()) {
+        return Err("EA OAuth güvenlik doğrulaması (nonce) uyuşmadı.".into());
+    }
+    params
+        .get("token")
+        .cloned()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "EA erişim jetonu alınamadı.".to_string())
+}
+
+/// Opens an isolated, incognito native WebView popup for official Battle.net Account login.
+/// Once authenticated on `account.battle.net`, fetches the user's official games & classic games
+/// directly from Blizzard's account APIs and transfers the JSON payload to Rust via loopback.
+pub async fn run_battlenet_oauth_popup(app: AppHandle) -> Result<BattleNetWebSyncPayload, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Yerel Battle.net dinleyicisi başlatılamadı: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let nonce = Uuid::new_v4().to_string();
+
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    let close_tx = Arc::new(Mutex::new(Some(close_tx)));
+
+    close_existing_popup(&app, "auth-battlenet");
+
+    let parsed_url = "https://account.battle.net/games"
+        .parse()
+        .map_err(|e| format!("Battle.net URL hatası: {e}"))?;
+
+    let nonce_for_load = nonce.clone();
+    let popup = WebviewWindowBuilder::new(&app, "auth-battlenet", WebviewUrl::External(parsed_url))
+        .title("Blizzard Battle.net ile Güvenli Giriş")
+        .inner_size(560.0, 760.0)
+        .center()
+        .incognito(true)
+        .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
+        .on_page_load(move |window, payload| {
+            let url_str = payload.url().as_str();
+            if url_str.starts_with("https://account.battle.net/games")
+                || url_str.starts_with("https://account.battle.net/overview")
+            {
+                let js = format!(
+                    r#"
+                    (async function() {{
+                        if (window.__glBnetSyncing) return;
+                        window.__glBnetSyncing = true;
+                        try {{
+                            var accRes = await fetch('https://account.battle.net/api/', {{ credentials: 'include' }});
+                            if (!accRes.ok) {{ window.__glBnetSyncing = false; return; }}
+                            var account = await accRes.json();
+                            if (!account || !account.authenticated) {{ window.__glBnetSyncing = false; return; }}
+                            var gamesAndSubs = null;
+                            var classicGames = null;
+                            try {{
+                                var gRes = await fetch('https://account.battle.net/api/games-and-subs', {{ credentials: 'include' }});
+                                if (gRes.ok) gamesAndSubs = await gRes.json();
+                            }} catch (e) {{}}
+                            try {{
+                                var cRes = await fetch('https://account.battle.net/api/classic-games', {{ credentials: 'include' }});
+                                if (cRes.ok) classicGames = await cRes.json();
+                            }} catch (e) {{}}
+                            var bodyStr = JSON.stringify({{ account: account, gamesAndSubs: gamesAndSubs, classicGames: classicGames }});
+                            var target = 'http://127.0.0.1:{port}/battlenet?nonce={nonce_for_load}';
+                            try {{
+                                await fetch(target, {{
+                                    method: 'POST',
+                                    headers: {{ 'Content-Type': 'text/plain;charset=UTF-8' }},
+                                    body: bodyStr
+                                }});
+                            }} catch (err) {{
+                                var form = document.createElement('form');
+                                form.method = 'POST';
+                                form.action = target;
+                                var inp = document.createElement('input');
+                                inp.type = 'hidden';
+                                inp.name = 'payload';
+                                inp.value = bodyStr;
+                                form.appendChild(inp);
+                                document.body.appendChild(form);
+                                form.submit();
+                            }}
+                        }} catch (e) {{
+                            window.__glBnetSyncing = false;
+                        }}
+                    }})();
+                    "#
+                );
+                let _ = window.eval(&js);
+            }
+        })
+        .build()
+        .map_err(|e| format!("Battle.net giriş penceresi açılamadı: {e}"))?;
+
+    let close_ref = Arc::clone(&close_tx);
+    popup.on_window_event(move |ev| {
+        if matches!(ev, WindowEvent::Destroyed) {
+            if let Some(tx) = close_ref.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let (query_string, body_text) = tokio::select! {
+        res = wait_single_http_post_callback(listener) => res?,
+        _ = close_rx => return Err("Battle.net giriş penceresi kullanıcı tarafından kapatıldı.".into()),
+        _ = tokio::time::sleep(Duration::from_secs(240)) => {
+            close_existing_popup(&app, "auth-battlenet");
+            return Err("Battle.net giriş süresi doldu.".into());
+        }
+    };
+
+    close_existing_popup(&app, "auth-battlenet");
+
+    let params = parse_query_params(&query_string);
+    if params.get("nonce").map(|s| s.as_str()) != Some(nonce.as_str()) {
+        return Err("Battle.net güvenlik doğrulaması (nonce) uyuşmadı.".into());
+    }
+
+    let raw_json = if let Some(encoded) = body_text.strip_prefix("payload=") {
+        urlencoding::decode(encoded)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| encoded.to_string())
+    } else {
+        body_text
+    };
+
+    serde_json::from_str::<BattleNetWebSyncPayload>(&raw_json)
+        .map_err(|e| format!("Battle.net kütüphane verisi ayrıştırılamadı: {e}"))
+}
+
 fn close_existing_popup(app: &AppHandle, label: &str) {
     if let Some(win) = app.get_webview_window(label) {
         let _ = win.close();
@@ -300,6 +579,79 @@ async fn wait_single_http_callback(listener: TcpListener) -> Result<String, Stri
     let _ = socket.shutdown().await;
 
     Ok(query)
+}
+
+/// Receives a single HTTP POST callback (automatically answering CORS preflight OPTIONS)
+/// and reads the full request body based on `Content-Length` (for larger JSON payloads like Battle.net).
+async fn wait_single_http_post_callback(listener: TcpListener) -> Result<(String, String), String> {
+    loop {
+        let (mut socket, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("POST callback bağlantısı alınamadı: {e}"))?;
+
+        let mut raw = Vec::with_capacity(16384);
+        let mut tmp = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            let n = socket
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("POST callback verisi okunamadı: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers_str = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if raw.len() >= he + content_length || raw.len() > 2_000_000 {
+                    break;
+                }
+            }
+        }
+
+        let he = header_end.unwrap_or(raw.len());
+        let header_str = String::from_utf8_lossy(&raw[..he]);
+        let first_line = header_str.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            continue;
+        }
+
+        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("").to_string();
+        let body = String::from_utf8_lossy(&raw[he..]).to_string();
+
+        let resp_body = "<html><body style='background:#0e141b;color:#e5eef7;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'><h3>Giris basarili! Pencere kapatiliyor...</h3></body></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+
+        return Ok((query, body));
+    }
 }
 
 fn parse_query_params(query: &str) -> HashMap<String, String> {

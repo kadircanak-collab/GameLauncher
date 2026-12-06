@@ -10,9 +10,10 @@ use crate::db::models::{
 };
 use crate::db::Database;
 use crate::integrations::secrets::{
-    delete_secret, has_secret, set_secret, KEY_EPIC_ACCESS_TOKEN, KEY_EPIC_REFRESH_TOKEN,
-    KEY_GOG_ACCESS_TOKEN, KEY_GOG_REFRESH_TOKEN, KEY_IGDB_CLIENT_ID, KEY_IGDB_CLIENT_SECRET,
-    KEY_STEAMGRIDDB_API, KEY_STEAM_API,
+    delete_secret, has_secret, set_secret, KEY_EA_ACCESS_TOKEN, KEY_EPIC_ACCESS_TOKEN,
+    KEY_EPIC_REFRESH_TOKEN, KEY_GOG_ACCESS_TOKEN, KEY_GOG_REFRESH_TOKEN, KEY_IGDB_CLIENT_ID,
+    KEY_IGDB_CLIENT_SECRET, KEY_ITCH_API_KEY, KEY_STEAMGRIDDB_API, KEY_STEAM_API,
+    KEY_XBOX_ACCESS_TOKEN, KEY_XBOX_REFRESH_TOKEN, KEY_XBOX_XSTS_JSON,
 };
 use crate::runtime::disk_size::compute_dir_size_bytes;
 use crate::runtime::launcher::{launch_game_process, open_folder_in_explorer};
@@ -245,6 +246,13 @@ fn open_game_store_page(
             game.launch_uri
                 .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
         }
+    } else if game.source == "ubisoft" {
+        if let Some(ref ext_id) = game.external_id {
+            format!("uplay://install/{ext_id}")
+        } else {
+            game.launch_uri
+                .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
+        }
     } else {
         game.launch_uri
             .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
@@ -289,12 +297,15 @@ async fn sync_platform_playtimes(state: State<'_, AppState>) -> Result<usize, St
     .await
     .unwrap_or(0);
 
-    // 2. Official Epic Games Playtime API sync (when Epic account is connected)
-    let epic_updated = integrations::epic_api::sync_epic_playtimes(&state.db)
-        .await
-        .unwrap_or(0);
+    // 2. Official Epic Games & Xbox Live Playtime API sync (when accounts are connected)
+    let (epic_res, xbox_res) = tokio::join!(
+        integrations::epic_api::sync_epic_playtimes(&state.db),
+        integrations::xbox_api::sync_xbox_playtimes(&state.db),
+    );
+    let epic_updated = epic_res.unwrap_or(0);
+    let xbox_updated = xbox_res.unwrap_or(0);
 
-    Ok(local_updated + epic_updated)
+    Ok(local_updated + epic_updated + xbox_updated)
 }
 
 #[tauri::command]
@@ -432,6 +443,9 @@ fn get_secret_status(state: State<'_, AppState>) -> Result<SecretStatus, String>
         igdb_client_secret: has_secret(KEY_IGDB_CLIENT_SECRET),
         epic_connected: has_secret(KEY_EPIC_REFRESH_TOKEN),
         gog_connected: has_secret(KEY_GOG_REFRESH_TOKEN),
+        xbox_connected: has_secret(KEY_XBOX_REFRESH_TOKEN) || has_secret(KEY_XBOX_XSTS_JSON),
+        ea_connected: has_secret(KEY_EA_ACCESS_TOKEN),
+        itch_connected: has_secret(KEY_ITCH_API_KEY),
     })
 }
 
@@ -470,8 +484,18 @@ fn disconnect_account(state: State<'_, AppState>, provider: String) -> Result<()
             delete_secret(KEY_GOG_ACCESS_TOKEN);
             delete_secret(KEY_GOG_REFRESH_TOKEN);
         }
+        "xbox" => {
+            delete_secret(KEY_XBOX_ACCESS_TOKEN);
+            delete_secret(KEY_XBOX_REFRESH_TOKEN);
+            delete_secret(KEY_XBOX_XSTS_JSON);
+        }
+        "ea" => delete_secret(KEY_EA_ACCESS_TOKEN),
+        "itch" => delete_secret(KEY_ITCH_API_KEY),
         _ => {}
     }
+    let _ = state
+        .db
+        .purge_uninstalled_source_except(&provider, &std::collections::HashSet::new());
     state.db.remove_account(&provider)
 }
 
@@ -535,6 +559,70 @@ async fn connect_sync_gog(
     code_or_url: Option<String>,
 ) -> Result<SyncSummary, String> {
     integrations::gog_api::connect_and_sync_gog(&state.db, code_or_url).await
+}
+
+#[tauri::command]
+async fn login_xbox_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let code = integrations::oauth_window::run_xbox_oauth_popup(app).await?;
+    integrations::xbox_api::connect_and_sync_xbox(&state.db, Some(code)).await
+}
+
+#[tauri::command]
+async fn connect_sync_xbox(
+    state: State<'_, AppState>,
+    authorization_code: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::xbox_api::connect_and_sync_xbox(&state.db, authorization_code).await
+}
+
+#[tauri::command]
+async fn login_ea_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let token = integrations::oauth_window::run_ea_oauth_popup(app).await?;
+    integrations::ea_api::connect_and_sync_ea(&state.db, Some(token)).await
+}
+
+#[tauri::command]
+async fn connect_sync_ea(
+    state: State<'_, AppState>,
+    access_token: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::ea_api::connect_and_sync_ea(&state.db, access_token).await
+}
+
+#[tauri::command]
+async fn connect_sync_ubisoft(state: State<'_, AppState>) -> Result<SyncSummary, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || integrations::ubisoft_api::connect_and_sync_ubisoft(&db))
+        .await
+        .map_err(|e| format!("Ubisoft senkronizasyon görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+async fn login_battlenet_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncSummary, String> {
+    let payload = integrations::oauth_window::run_battlenet_oauth_popup(app).await?;
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        integrations::battlenet_api::sync_battlenet_from_payload(&db, payload)
+    })
+    .await
+    .map_err(|e| format!("Battle.net senkronizasyon görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+async fn connect_sync_itch(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+) -> Result<SyncSummary, String> {
+    integrations::itch_api::connect_and_sync_itch(&state.db, api_key).await
 }
 
 #[tauri::command]
@@ -705,6 +793,13 @@ pub fn run() {
             login_gog_oauth,
             get_gog_auth_url,
             connect_sync_gog,
+            login_xbox_oauth,
+            connect_sync_xbox,
+            login_ea_oauth,
+            connect_sync_ea,
+            connect_sync_ubisoft,
+            login_battlenet_oauth,
+            connect_sync_itch,
             check_for_updates,
             install_app_update,
             get_just_updated_version,

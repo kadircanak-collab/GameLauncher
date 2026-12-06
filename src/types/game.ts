@@ -7,6 +7,7 @@ export type GameSource =
   | "ubisoft"
   | "ea"
   | "battlenet"
+  | "itch"
   | "custom";
 
 export interface GameMetadata {
@@ -84,7 +85,7 @@ export interface ScanCandidate {
 }
 
 export interface ConnectedAccount {
-  provider: "steam" | "epic" | "gog" | string;
+  provider: "steam" | "epic" | "gog" | "xbox" | "ea" | "ubisoft" | "battlenet" | "itch" | string;
   accountId: string;
   displayName: string;
   avatarUrl: string | null;
@@ -136,6 +137,9 @@ export interface SecretStatus {
   igdbClientSecret: boolean;
   epicConnected: boolean;
   gogConnected: boolean;
+  xboxConnected: boolean;
+  eaConnected: boolean;
+  itchConnected: boolean;
 }
 
 export interface RunningGameStatus {
