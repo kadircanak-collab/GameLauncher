@@ -224,7 +224,7 @@ export function TopBar() {
         <button
           disabled={isScanning}
           onClick={() => runScan(false)}
-          title="Steam, Epic, GOG, Xbox, Riot ve Ubisoft kurulu oyunlarını hızlı tara"
+          title="Steam, Epic, GOG, Xbox, Riot, Ubisoft, EA ve Battle.net kurulu oyunlarını hızlı tara"
           className="px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#3898db]/15 hover:bg-[#3898db]/25 text-[#4da8e8] border border-[#3898db]/35 flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] disabled:opacity-50 cursor-pointer whitespace-nowrap"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? "animate-spin" : ""}`} />

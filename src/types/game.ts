@@ -1,4 +1,13 @@
-export type GameSource = "steam" | "epic" | "gog" | "xbox" | "riot" | "ubisoft" | "custom";
+export type GameSource =
+  | "steam"
+  | "epic"
+  | "gog"
+  | "xbox"
+  | "riot"
+  | "ubisoft"
+  | "ea"
+  | "battlenet"
+  | "custom";
 
 export interface GameMetadata {
   steamgriddbId: number | null;
@@ -98,6 +107,8 @@ export interface ScanSummary {
   xboxFound: number;
   riotFound: number;
   ubisoftFound: number;
+  eaFound: number;
+  battlenetFound: number;
   thirdPartyCandidates: number;
   totalGames: number;
   drivesScanned: string[];

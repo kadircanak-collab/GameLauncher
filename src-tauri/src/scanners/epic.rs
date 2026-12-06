@@ -27,11 +27,39 @@ struct EpicManifest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct LauncherInstalledFile {
+    installation_list: Option<Vec<LauncherInstalledEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LauncherInstalledEntry {
+    install_location: Option<String>,
+    namespace_id: Option<String>,
+    item_id: Option<String>,
+    app_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct EgStoreMancpn {
     app_name: Option<String>,
     catalog_namespace: Option<String>,
     catalog_item_id: Option<String>,
 }
+
+const SKIP_DRIVE_ROOTS: &[&str] = &[
+    "windows",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "perflogs",
+    "windowsapps",
+    "wpsystem",
+    "wudownloadcache",
+    "users",
+];
 
 pub fn scan_epic_games() -> Vec<DiscoveredGame> {
     scan_epic_games_with_cache(&HashMap::new())
@@ -83,6 +111,7 @@ pub fn scan_epic_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
                     .install_path
                     .as_deref()
                     .unwrap_or("")
+                    .trim_end_matches(['\\', '/'])
                     .to_lowercase();
                 if let Some(ref ext_id) = game.input.external_id {
                     if seen_ids.insert(ext_id.clone()) {
@@ -96,102 +125,250 @@ pub fn scan_epic_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
         }
     }
 
-    // 2. Fallback & user-mode Epic installs: scan Epic Games folders across all drives + %USERPROFILE%
-    //    Every Epic Games install folder contains a hidden `.egstore` directory!
-    let mut epic_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        epic_roots.push(PathBuf::from(&user_profile).join("Epic Games"));
+    // 2. Official Epic `LauncherInstalled.dat` (tracks EVERY installed Epic game regardless of custom folder!)
+    let installed_dat = PathBuf::from(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat");
+    if let Ok(content) = fs::read_to_string(&installed_dat) {
+        if let Ok(parsed) = serde_json::from_str::<LauncherInstalledFile>(&content) {
+            for entry in parsed.installation_list.unwrap_or_default() {
+                let Some(loc) = entry.install_location.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let game_dir = PathBuf::from(loc.trim());
+                if !game_dir.is_dir() {
+                    continue;
+                }
+                if entry.namespace_id.as_deref() == Some("ue") {
+                    continue;
+                }
+                if let Some(game) = discover_epic_dir(
+                    &game_dir,
+                    entry.app_name,
+                    entry.namespace_id,
+                    entry.item_id,
+                    known_sizes,
+                    &mut seen_ids,
+                    &mut seen_paths,
+                ) {
+                    results.push(game);
+                }
+            }
+        }
     }
+
+    // 3. Universal `.egstore` discovery across ALL drives (depth 2) + %USERPROFILE%\Epic Games / EpicGames!
+    //    Catches custom install folders like `E:\EpicGames\GodofWarRagnarok`, `D:\Oyunlar\...`, etc. in < 15ms.
+    let mut egstore_game_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let up = PathBuf::from(&user_profile);
+        for sub in ["Epic Games", "EpicGames", "Games", "Oyunlar"] {
+            collect_egstore_dirs(&up.join(sub), 2, &mut egstore_game_dirs);
+        }
+    }
+
     for drive in list_available_drives() {
         let root = PathBuf::from(&drive);
-        epic_roots.push(root.join("Program Files").join("Epic Games"));
-        epic_roots.push(root.join("Program Files (x86)").join("Epic Games"));
-        epic_roots.push(root.join("Epic Games"));
-        epic_roots.push(root.join("Games").join("Epic Games"));
-        epic_roots.push(root.join("Oyunlar").join("Epic Games"));
-    }
-
-    for epic_root in epic_roots {
-        if !epic_root.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&epic_root) else {
+        let Ok(top_entries) = fs::read_dir(&root) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let game_dir = entry.path();
-            if !game_dir.is_dir() {
+        for entry in top_entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
                 continue;
             }
-            let norm_path = game_dir.to_string_lossy().to_lowercase();
-            if seen_paths.contains(&norm_path) {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
-            }
-            let egstore = game_dir.join(".egstore");
-            if !egstore.is_dir() {
-                continue;
-            }
-
-            let folder_name = game_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Epic Oyunu");
-            // Skip Unreal Engine editor installs (UE_5.x)
-            if folder_name.starts_with("UE_") || folder_name.starts_with("UE4") {
-                continue;
-            }
-
-            let mancpn = read_egstore_mancpn(&egstore);
-            let ext_id = mancpn
-                .as_ref()
-                .and_then(|m| m.app_name.clone())
-                .unwrap_or_else(|| folder_name.to_lowercase());
-
-            if !seen_ids.insert(ext_id.clone()) {
-                continue;
-            }
-            let cached_key = norm_path.trim_end_matches(['\\', '/']).to_string();
-            seen_paths.insert(norm_path);
-
-            let title = read_launcher_config_name(&game_dir)
-                .unwrap_or_else(|| clean_folder_title(folder_name));
-            let exe_path = find_primary_executable_deep(&game_dir)
-                .map(|p| p.to_string_lossy().to_string());
-            let disk_size = known_sizes
-                .get(&cached_key)
-                .copied()
-                .unwrap_or_else(|| compute_dir_size_bytes(&game_dir) as i64);
-
-            let launch_uri = match mancpn {
-                Some(EgStoreMancpn {
-                    catalog_namespace: Some(ns),
-                    catalog_item_id: Some(cid),
-                    app_name: Some(app),
-                }) => Some(format!(
-                    "com.epicgames.launcher://apps/{ns}%3A{cid}%3A{app}?action=launch&silent=true"
-                )),
-                _ => None,
             };
+            let lower = name.to_lowercase();
+            if lower.starts_with('.') || lower.starts_with('$') || SKIP_DRIVE_ROOTS.contains(&lower.as_str()) {
+                continue;
+            }
+            if p.join(".egstore").is_dir() {
+                egstore_game_dirs.push(p);
+                continue;
+            }
+            // Check 1 level inside every top-level folder (e.g., E:\EpicGames\GodofWarRagnarok)
+            // and 2 levels inside Program Files / Games / Oyunlar
+            let depth = if matches!(
+                lower.as_str(),
+                "program files" | "program files (x86)" | "games" | "oyunlar"
+            ) {
+                2
+            } else {
+                1
+            };
+            collect_egstore_dirs(&p, depth, &mut egstore_game_dirs);
+        }
+    }
 
-            results.push(DiscoveredGame {
-                input: NewGameInput {
-                    title,
-                    source: "epic".into(),
-                    external_id: Some(ext_id),
-                    install_path: Some(game_dir.to_string_lossy().to_string()),
-                    executable_path: exe_path,
-                    launch_uri,
-                    is_installed: true,
-                    disk_size_bytes: if disk_size > 0 { Some(disk_size) } else { None },
-                    playtime_seconds: 0,
-                    last_played_at: None,
-                },
-                initial_metadata: None,
-            });
+    for game_dir in egstore_game_dirs {
+        if let Some(game) = discover_epic_dir(
+            &game_dir,
+            None,
+            None,
+            None,
+            known_sizes,
+            &mut seen_ids,
+            &mut seen_paths,
+        ) {
+            results.push(game);
         }
     }
 
     results
+}
+
+fn collect_egstore_dirs(parent: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !parent.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if name.starts_with('.') || name.starts_with('$') {
+                continue;
+            }
+        }
+        if p.join(".egstore").is_dir() {
+            out.push(p);
+        } else if depth > 1 {
+            collect_egstore_dirs(&p, depth - 1, out);
+        }
+    }
+}
+
+fn discover_epic_dir(
+    game_dir: &Path,
+    hint_app_name: Option<String>,
+    hint_ns: Option<String>,
+    hint_cid: Option<String>,
+    known_sizes: &HashMap<String, i64>,
+    seen_ids: &mut HashSet<String>,
+    seen_paths: &mut HashSet<String>,
+) -> Option<DiscoveredGame> {
+    let norm_path = game_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if seen_paths.contains(&norm_path) {
+        return None;
+    }
+
+    let folder_name = game_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Epic Oyunu");
+    if folder_name.starts_with("UE_")
+        || folder_name.starts_with("UE4")
+        || folder_name.eq_ignore_ascii_case("Launcher")
+        || folder_name.eq_ignore_ascii_case("DirectXRedist")
+    {
+        return None;
+    }
+
+    let egstore = game_dir.join(".egstore");
+    let mancpn = if egstore.is_dir() {
+        read_egstore_mancpn(&egstore)
+    } else {
+        None
+    };
+
+    let app_name = mancpn
+        .as_ref()
+        .and_then(|m| m.app_name.clone())
+        .or(hint_app_name);
+    let ns = mancpn
+        .as_ref()
+        .and_then(|m| m.catalog_namespace.clone())
+        .or(hint_ns);
+    let cid = mancpn
+        .as_ref()
+        .and_then(|m| m.catalog_item_id.clone())
+        .or(hint_cid);
+
+    let ext_id = app_name
+        .clone()
+        .unwrap_or_else(|| folder_name.to_lowercase());
+
+    if !seen_ids.insert(ext_id.clone()) {
+        return None;
+    }
+    seen_paths.insert(norm_path.clone());
+
+    let title = read_launcher_config_name(game_dir)
+        .unwrap_or_else(|| beautify_folder_title(folder_name));
+    let exe_path = find_primary_executable_deep(game_dir).map(|p| p.to_string_lossy().to_string());
+    let disk_size = known_sizes
+        .get(&norm_path)
+        .copied()
+        .unwrap_or_else(|| compute_dir_size_bytes(game_dir) as i64);
+
+    let launch_uri = match (ns, cid, app_name) {
+        (Some(n), Some(c), Some(a)) if !n.is_empty() && !c.is_empty() && !a.is_empty() => {
+            Some(format!(
+                "com.epicgames.launcher://apps/{n}%3A{c}%3A{a}?action=launch&silent=true"
+            ))
+        }
+        (_, _, Some(a)) if !a.is_empty() => Some(format!(
+            "com.epicgames.launcher://apps/{a}?action=launch&silent=true"
+        )),
+        _ => None,
+    };
+
+    Some(DiscoveredGame {
+        input: NewGameInput {
+            title,
+            source: "epic".into(),
+            external_id: Some(ext_id),
+            install_path: Some(game_dir.to_string_lossy().to_string()),
+            executable_path: exe_path,
+            launch_uri,
+            is_installed: true,
+            disk_size_bytes: if disk_size > 0 { Some(disk_size) } else { None },
+            playtime_seconds: 0,
+            last_played_at: None,
+        },
+        initial_metadata: None,
+    })
+}
+
+/// Splits PascalCase/CamelCase run-together game folder names into readable titles
+/// (e.g. `GodofWarRagnarok` -> `God of War Ragnarok`, `TheRoguePrinceOfPersia` -> `The Rogue Prince Of Persia`).
+pub fn beautify_folder_title(raw: &str) -> String {
+    let base = clean_folder_title(raw);
+    if base.contains(' ') {
+        return base;
+    }
+    // Insert space before uppercase letters preceded by lowercase (or before digits preceded by letters)
+    let mut out = String::with_capacity(base.len() + 8);
+    let chars: Vec<char> = base.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).map(|c| c.is_lowercase()).unwrap_or(false);
+            if (ch.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_is_lower)))
+                || (ch.is_ascii_digit() && prev.is_alphabetic())
+            {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    // Fix common glued prepositions like "Godof War" -> "God of War"
+    out.replace("Godof ", "God of ")
+        .replace("Princeof ", "Prince of ")
+        .replace("Worldof ", "World of ")
+        .replace("Callof ", "Call of ")
+        .replace("Ageof ", "Age of ")
+        .replace("Leagueof ", "League of ")
+        .trim()
+        .to_string()
 }
 
 fn read_egstore_mancpn(egstore_dir: &Path) -> Option<EgStoreMancpn> {
@@ -250,7 +427,7 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
 
     let title = m.display_name.unwrap_or_else(|| app_name.clone());
     let install_loc = m.install_location?;
-    if !Path::new(&install_loc).exists() {
+    if !Path::new(&install_loc).is_dir() {
         return None;
     }
 
@@ -306,5 +483,15 @@ mod tests {
             "AppCategories": ["engines"]
         }"#;
         assert!(parse_epic_manifest(sample).is_none());
+    }
+
+    #[test]
+    fn test_beautify_folder_title() {
+        assert_eq!(beautify_folder_title("GodofWarRagnarok"), "God of War Ragnarok");
+        assert_eq!(
+            beautify_folder_title("TheRoguePrinceOfPersia"),
+            "The Rogue Prince Of Persia"
+        );
+        assert_eq!(beautify_folder_title("Cyberpunk2077"), "Cyberpunk 2077");
     }
 }

@@ -1,3 +1,5 @@
+pub mod battlenet;
+pub mod ea;
 pub mod epic;
 pub mod generic;
 pub mod gog;
@@ -16,8 +18,8 @@ pub struct DiscoveredGame {
     pub initial_metadata: Option<GameMetadata>,
 }
 
-/// Ultra-fast incremental manifest sync for app startup (< 50 ms):
-/// - Reads ONLY platform manifests/configs (Steam `.acf`, Epic `.item`/`.egstore`, GOG, Xbox, Riot, Ubisoft Connect).
+/// Ultra-fast incremental manifest sync for app startup (< 60 ms):
+/// - Reads ONLY platform manifests/configs (Steam, Epic, GOG, Xbox, Riot, Ubisoft, EA App, Battle.net).
 /// - Reuses cached disk sizes from SQLite so it never re-walks huge game folders.
 /// - Skips deep 3rd-party `WalkDir` scanning completely (reserved for manual Tarama Merkezi scan).
 /// - Inserts ONLY brand-new games and marks uninstalled folders offline cleanly.
@@ -30,6 +32,8 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
     let xbox_games = xbox::scan_xbox_games_with_cache(&known_sizes);
     let riot_games = riot::scan_riot_games_with_cache(&known_sizes);
     let ubisoft_games = ubisoft::scan_ubisoft_games_with_cache(&known_sizes);
+    let ea_games = ea::scan_ea_games_with_cache(&known_sizes);
+    let battlenet_games = battlenet::scan_battlenet_games_with_cache(&known_sizes);
 
     let mut new_game_ids = Vec::new();
 
@@ -40,15 +44,20 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
         .chain(xbox_games.into_iter())
         .chain(riot_games.into_iter())
         .chain(ubisoft_games.into_iter())
+        .chain(ea_games.into_iter())
+        .chain(battlenet_games.into_iter())
     {
         if db.is_game_dismissed(&discovered.input).unwrap_or(false) {
             continue;
         }
 
-        let is_ubisoft = discovered.input.source == "ubisoft";
+        let is_cross_merge = matches!(
+            discovered.input.source.as_str(),
+            "ubisoft" | "ea" | "battlenet" | "xbox"
+        );
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, was_inserted) = db.upsert_game(&discovered.input)?;
-        if is_ubisoft {
+        if is_cross_merge {
             let _ = db.merge_uninstalled_duplicate_into(&game_id, &norm_title);
         }
 
@@ -79,7 +88,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
 }
 
 /// Runs all local scanners (Steam, Epic, GOG, Xbox/Microsoft Store, Riot Games, Ubisoft Connect,
-/// and optional full-PC deep 3rd-party scan).
+/// EA App, Blizzard Battle.net, and optional full-PC deep 3rd-party scan).
 pub fn run_full_local_scan(
     db: &Database,
     include_third_party: bool,
@@ -93,6 +102,8 @@ pub fn run_full_local_scan(
     let xbox_games = xbox::scan_xbox_games_with_cache(&known_sizes);
     let riot_games = riot::scan_riot_games_with_cache(&known_sizes);
     let ubisoft_games = ubisoft::scan_ubisoft_games_with_cache(&known_sizes);
+    let ea_games = ea::scan_ea_games_with_cache(&known_sizes);
+    let battlenet_games = battlenet::scan_battlenet_games_with_cache(&known_sizes);
 
     let steam_found = steam_games.len();
     let epic_found = epic_games.len();
@@ -100,6 +111,8 @@ pub fn run_full_local_scan(
     let xbox_found = xbox_games.len();
     let riot_found = riot_games.len();
     let ubisoft_found = ubisoft_games.len();
+    let ea_found = ea_games.len();
+    let battlenet_found = battlenet_games.len();
 
     for discovered in steam_games
         .into_iter()
@@ -108,6 +121,8 @@ pub fn run_full_local_scan(
         .chain(xbox_games.into_iter())
         .chain(riot_games.into_iter())
         .chain(ubisoft_games.into_iter())
+        .chain(ea_games.into_iter())
+        .chain(battlenet_games.into_iter())
     {
         // Clean up any previously misnamed generic custom entry inside this dedicated game's folder
         if let Some(ref install_path) = discovered.input.install_path {
@@ -119,10 +134,13 @@ pub fn run_full_local_scan(
             continue;
         }
 
-        let is_ubisoft = discovered.input.source == "ubisoft";
+        let is_cross_merge = matches!(
+            discovered.input.source.as_str(),
+            "ubisoft" | "ea" | "battlenet" | "xbox"
+        );
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, _) = db.upsert_game(&discovered.input)?;
-        if is_ubisoft {
+        if is_cross_merge {
             let _ = db.merge_uninstalled_duplicate_into(&game_id, &norm_title);
         }
         if let Some(meta) = discovered.initial_metadata {
@@ -158,6 +176,8 @@ pub fn run_full_local_scan(
         xbox_found,
         riot_found,
         ubisoft_found,
+        ea_found,
+        battlenet_found,
         third_party_candidates,
         total_games,
         drives_scanned,

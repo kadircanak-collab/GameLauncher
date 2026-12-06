@@ -134,7 +134,7 @@ export function ScannerView() {
         </label>
 
         {lastScanSummary && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 pt-3 border-t border-[#202b38]">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 pt-3 border-t border-[#202b38]">
             <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
               <div className="text-[11px] text-[#5f7489]">Steam</div>
               <div className="text-lg font-bold text-[#4da8e8]">{lastScanSummary.steamFound}</div>
@@ -158,6 +158,14 @@ export function ScannerView() {
             <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
               <div className="text-[11px] text-[#5f7489]">Ubisoft</div>
               <div className="text-lg font-bold text-[#8ab4ff]">{lastScanSummary.ubisoftFound ?? 0}</div>
+            </div>
+            <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+              <div className="text-[11px] text-[#5f7489]">EA App</div>
+              <div className="text-lg font-bold text-[#ff9c7a]">{lastScanSummary.eaFound ?? 0}</div>
+            </div>
+            <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+              <div className="text-[11px] text-[#5f7489]">Battle.net</div>
+              <div className="text-lg font-bold text-[#5ec8ff]">{lastScanSummary.battlenetFound ?? 0}</div>
             </div>
             <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
               <div className="text-[11px] text-[#5f7489]">3. Parti Aday</div>

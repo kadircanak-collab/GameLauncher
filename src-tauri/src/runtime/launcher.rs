@@ -50,6 +50,30 @@ pub fn launch_game_process(app: &AppHandle, game: &GameRecord) -> Result<Option<
                 return Ok(Some(child.id()));
             }
         }
+
+        // 1b. Blizzard Battle.net custom launch URI -> detached Battle.net.exe --exec="launch <uid>"
+        if let Some(rest) = uri.strip_prefix("battlenet-launch://") {
+            let (uid, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+            let bnet_exe = query_part
+                .strip_prefix("exe=")
+                .and_then(|e| urlencoding::decode(e).ok())
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| r"C:\Program Files (x86)\Battle.net\Battle.net.exe".into());
+
+            if Path::new(&bnet_exe).exists() && !uid.is_empty() {
+                let mut cmd = Command::new(&bnet_exe);
+                cmd.arg(format!("--exec=launch {uid}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+                cmd.spawn()
+                    .map_err(|e| format!("Battle.net başlatılamadı: {e}"))?;
+                return Ok(None);
+            }
+        }
     }
 
     // 2. Xbox / Microsoft Store games -> launch via Windows Shell (ShellExecuteW)
@@ -64,13 +88,15 @@ pub fn launch_game_process(app: &AppHandle, game: &GameRecord) -> Result<Option<
         }
     }
 
-    // 3. Steam / Epic / Ubisoft Connect platform URIs -> native ShellExecuteW (preserves %3A and & params intact!)
-    if matches!(game.source.as_str(), "steam" | "epic" | "ubisoft") {
+    // 3. Steam / Epic / Ubisoft Connect / EA App / Battle.net URIs -> native ShellExecuteW
+    if matches!(game.source.as_str(), "steam" | "epic" | "ubisoft" | "ea" | "battlenet") {
         if let Some(ref uri) = game.launch_uri {
-            app.opener()
-                .open_url(uri, None::<&str>)
-                .map_err(|e| format!("Platform bağlantısı açılamadı ({uri}): {e}"))?;
-            return Ok(None);
+            if !uri.starts_with("battlenet-launch://") {
+                app.opener()
+                    .open_url(uri, None::<&str>)
+                    .map_err(|e| format!("Platform bağlantısı açılamadı ({uri}): {e}"))?;
+                return Ok(None);
+            }
         }
     }
 

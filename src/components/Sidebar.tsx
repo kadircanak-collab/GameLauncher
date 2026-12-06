@@ -22,6 +22,8 @@ const SOURCE_TABS: { key: SourceFilter; label: string }[] = [
   { key: "xbox", label: "Xbox" },
   { key: "riot", label: "Riot" },
   { key: "ubisoft", label: "Ubisoft" },
+  { key: "ea", label: "EA" },
+  { key: "battlenet", label: "Battle.net" },
   { key: "custom", label: "Harici" },
 ];
 

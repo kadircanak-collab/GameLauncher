@@ -186,12 +186,18 @@ fn title_from_install_dir(path: &Path) -> String {
 }
 
 pub fn clean_ubisoft_title(raw: &str) -> String {
-    raw.trim()
+    let cleaned = raw
+        .trim()
         .replace('™', "")
         .replace('®', "")
         .replace("  ", " ")
         .trim()
-        .to_string()
+        .to_string();
+    if !cleaned.contains(' ') && cleaned.chars().filter(|c| c.is_uppercase()).count() >= 2 {
+        crate::scanners::epic::beautify_folder_title(&cleaned)
+    } else {
+        cleaned
+    }
 }
 
 #[cfg(test)]

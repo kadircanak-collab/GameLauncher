@@ -191,13 +191,21 @@ const GAME_SDK_PREFIXES: &[(&str, i32, &str)] = &[
     ("dstorage.dll", 25, "DirectStorage"),
     ("gfsdk_", 25, "NVIDIA GameWorks"),
     ("onlinefix", 30, "OnlineFix"),
+    ("steamclient", 30, "Steam Client DLL"),
+    ("goldberg", 30, "Goldberg Emu"),
+    ("emp.dll", 30, "Game Runtime DLL"),
+    ("rld.dll", 30, "Game Runtime DLL"),
+    ("d3dx9_", 25, "DirectX 9 Game SDK"),
+    ("d3dx10_", 25, "DirectX 10 Game SDK"),
+    ("d3dx11_", 25, "DirectX 11 Game SDK"),
+    ("xaudio2_", 20, "XAudio2 Game Audio"),
     ("xinput1_", 15, "XInput Controller"),
     ("sdl2.dll", 15, "SDL2"),
 ];
 
 const GAME_ARCHIVE_EXTENSIONS: &[&str] = &[
     "archive", "pak", "vpk", "bsa", "ba2", "rpf", "forge", "cpk", "wad", "pck", "rpa", "rgss3a",
-    "rgss2a", "assets", "unity3d", "big", "upk", "uasset", "sdfdata",
+    "rgss2a", "assets", "unity3d", "big", "upk", "uasset", "sdfdata", "img",
 ];
 
 pub fn list_available_drives() -> Vec<String> {
@@ -285,18 +293,25 @@ fn collect_candidate_directories(
                 "program files"
                     | "program files (x86)"
                     | "games"
+                    | "game"
                     | "oyunlar"
                     | "oyun"
                     | "gog games"
                     | "epic games"
+                    | "epicgames"
                     | "ea games"
+                    | "origin games"
+                    | "xbox games"
                     | "ubisoft"
+                    | "ubisoft games"
+                    | "blizzard"
+                    | "emulators"
                     | "repacks"
                     | "downloads"
             );
 
             if is_container {
-                collect_subfolders(&path, 3, known_install_paths, &mut dirs);
+                collect_subfolders(&path, 4, known_install_paths, &mut dirs);
             } else if lower == "users" {
                 if let Ok(users) = fs::read_dir(&path) {
                     for u in users.flatten() {
@@ -304,17 +319,25 @@ fn collect_candidate_directories(
                         if !up.is_dir() {
                             continue;
                         }
-                        for sub in ["Games", "Oyunlar", "Epic Games", "Downloads", "Desktop"] {
+                        for sub in [
+                            "Games",
+                            "Oyunlar",
+                            "Epic Games",
+                            "EpicGames",
+                            "Downloads",
+                            "Desktop",
+                            "Documents",
+                        ] {
                             let sp = up.join(sub);
                             if sp.is_dir() {
-                                collect_subfolders(&sp, 2, known_install_paths, &mut dirs);
+                                collect_subfolders(&sp, 3, known_install_paths, &mut dirs);
                             }
                         }
                     }
                 }
             } else {
                 dirs.push(path.clone());
-                collect_subfolders(&path, 2, known_install_paths, &mut dirs);
+                collect_subfolders(&path, 3, known_install_paths, &mut dirs);
             }
         }
     }

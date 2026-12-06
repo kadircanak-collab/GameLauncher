@@ -127,6 +127,8 @@ pub struct ScanSummary {
     pub xbox_found: usize,
     pub riot_found: usize,
     pub ubisoft_found: usize,
+    pub ea_found: usize,
+    pub battlenet_found: usize,
     pub third_party_candidates: usize,
     pub total_games: usize,
     pub drives_scanned: Vec<String>,

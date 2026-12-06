@@ -82,6 +82,10 @@ export function sourceLabel(source: string): string {
       return "Riot Games";
     case "ubisoft":
       return "Ubisoft Connect";
+    case "ea":
+      return "EA App";
+    case "battlenet":
+      return "Battle.net";
     default:
       return "Harici";
   }
@@ -101,6 +105,10 @@ export function sourceBadgeClass(source: string): string {
       return "bg-[#4a151b]/90 text-[#fda4af] border-[#f43f5e]/40";
     case "ubisoft":
       return "bg-[#132145]/90 text-[#8ab4ff] border-[#4f80ff]/40";
+    case "ea":
+      return "bg-[#4a1d14]/90 text-[#ff9c7a] border-[#ff6b4a]/40";
+    case "battlenet":
+      return "bg-[#0d2847]/90 text-[#5ec8ff] border-[#00aeff]/40";
     default:
       return "bg-[#14332a]/90 text-[#5eead4] border-[#2dd4bf]/30";
   }
