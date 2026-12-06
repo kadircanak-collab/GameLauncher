@@ -342,26 +342,29 @@ fn discover_epic_dir(
 /// (e.g. `GodofWarRagnarok` -> `God of War Ragnarok`, `TheRoguePrinceOfPersia` -> `The Rogue Prince Of Persia`).
 pub fn beautify_folder_title(raw: &str) -> String {
     let base = clean_folder_title(raw);
-    if base.contains(' ') {
-        return base;
-    }
-    // Insert space before uppercase letters preceded by lowercase (or before digits preceded by letters)
-    let mut out = String::with_capacity(base.len() + 8);
-    let chars: Vec<char> = base.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if i > 0 {
-            let prev = chars[i - 1];
-            let next_is_lower = chars.get(i + 1).map(|c| c.is_lowercase()).unwrap_or(false);
-            if (ch.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_is_lower)))
-                || (ch.is_ascii_digit() && prev.is_alphabetic())
-            {
-                out.push(' ');
+    let spaced = if base.contains(' ') {
+        base
+    } else {
+        // Insert space before uppercase letters preceded by lowercase (or before digits preceded by letters)
+        let mut out = String::with_capacity(base.len() + 8);
+        let chars: Vec<char> = base.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_is_lower = chars.get(i + 1).map(|c| c.is_lowercase()).unwrap_or(false);
+                if (ch.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_is_lower)))
+                    || (ch.is_ascii_digit() && prev.is_alphabetic())
+                {
+                    out.push(' ');
+                }
             }
+            out.push(ch);
         }
-        out.push(ch);
-    }
+        out
+    };
     // Fix common glued prepositions like "Godof War" -> "God of War"
-    out.replace("Godof ", "God of ")
+    spaced
+        .replace("Godof ", "God of ")
         .replace("Princeof ", "Prince of ")
         .replace("Worldof ", "World of ")
         .replace("Callof ", "Call of ")
