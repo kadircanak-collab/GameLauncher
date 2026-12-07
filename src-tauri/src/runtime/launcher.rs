@@ -74,6 +74,35 @@ pub fn launch_game_process(app: &AppHandle, game: &GameRecord) -> Result<Option<
                 return Ok(None);
             }
         }
+
+        // 1c. Battlestate Games Launcher (Escape from Tarkov / Arena) -> detached BsgLauncher.exe
+        // Returns Ok(None) so PlaytimeTracker monitors the real `EscapeFromTarkov.exe` process instead of the launcher.
+        if let Some(rest) = uri.strip_prefix("bsg-launch://") {
+            let (_game_tag, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+            let bsg_exe = query_part
+                .strip_prefix("exe=")
+                .and_then(|e| urlencoding::decode(e).ok())
+                .map(|c| c.into_owned())
+                .filter(|p| Path::new(p).is_file())
+                .or_else(crate::scanners::bsg::find_bsg_launcher_exe);
+
+            if let Some(launcher_path) = bsg_exe {
+                let p = Path::new(&launcher_path);
+                let mut cmd = Command::new(p);
+                if let Some(parent) = p.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+                cmd.spawn()
+                    .map_err(|e| format!("Battlestate Games Launcher başlatılamadı: {e}"))?;
+                return Ok(None);
+            }
+        }
     }
 
     // 2. Xbox / Microsoft Store games -> launch via Windows Shell (ShellExecuteW)

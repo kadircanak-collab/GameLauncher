@@ -24,6 +24,7 @@ const SOURCE_TABS: { key: SourceFilter; label: string }[] = [
   { key: "ubisoft", label: "Ubisoft" },
   { key: "ea", label: "EA" },
   { key: "battlenet", label: "Battle.net" },
+  { key: "bsg", label: "Battlestate" },
   { key: "itch", label: "itch.io" },
   { key: "custom", label: "Harici" },
 ];
@@ -111,7 +112,6 @@ const SidebarGameRow = memo(function SidebarGameRow({
   game,
   isSelected,
   isRunning,
-  onPreview,
   onOpenDetail,
   onToggleFavorite,
   onDelete,
@@ -119,7 +119,6 @@ const SidebarGameRow = memo(function SidebarGameRow({
   game: GameRecord;
   isSelected: boolean;
   isRunning: boolean;
-  onPreview: (id: string) => void;
   onOpenDetail: (id: string) => void;
   onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
@@ -128,16 +127,12 @@ const SidebarGameRow = memo(function SidebarGameRow({
     <div
       role="button"
       tabIndex={0}
-      title="Önizlemek için tek tıkla • Detaylara girmek için çift tıkla"
-      onClick={() => onPreview(game.id)}
-      onDoubleClick={() => onOpenDetail(game.id)}
+      title={`${game.title} sayfasını aç`}
+      onClick={() => onOpenDetail(game.id)}
       onKeyDown={(e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           onOpenDetail(game.id);
-        } else if (e.key === " ") {
-          e.preventDefault();
-          onPreview(game.id);
         }
       }}
       onMouseEnter={() => {
@@ -210,8 +205,6 @@ export function Sidebar() {
     setActiveTab,
     selectedGameId,
     selectGame,
-    hoveredGameId: previewedGameId,
-    setHoveredGameId: setPreviewedGameId,
     toggleFavorite,
     deleteGame,
     searchQuery,
@@ -223,12 +216,6 @@ export function Sidebar() {
     runningGame,
     stopTracking,
   } = useLauncherStore();
-
-  function handlePreviewFromSidebar(id: string) {
-    setActiveTab("library");
-    selectGame(null);
-    setPreviewedGameId(id);
-  }
 
   const [favoritesOpen, setFavoritesOpen] = useState(true);
   const [installedOpen, setInstalledOpen] = useState(true);
@@ -420,9 +407,8 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={`fav-${game.id}`}
                         game={game}
-                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
+                        isSelected={selectedGameId === game.id}
                         isRunning={runningGame?.gameId === game.id}
-                        onPreview={handlePreviewFromSidebar}
                         onOpenDetail={selectGame}
                         onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}
@@ -459,9 +445,8 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={game.id}
                         game={game}
-                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
+                        isSelected={selectedGameId === game.id}
                         isRunning={runningGame?.gameId === game.id}
-                        onPreview={handlePreviewFromSidebar}
                         onOpenDetail={selectGame}
                         onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}
@@ -494,9 +479,8 @@ export function Sidebar() {
                       <SidebarGameRow
                         key={game.id}
                         game={game}
-                        isSelected={selectedGameId === game.id || (!selectedGameId && previewedGameId === game.id)}
+                        isSelected={selectedGameId === game.id}
                         isRunning={runningGame?.gameId === game.id}
-                        onPreview={handlePreviewFromSidebar}
                         onOpenDetail={selectGame}
                         onToggleFavorite={toggleFavorite}
                         onDelete={deleteGame}

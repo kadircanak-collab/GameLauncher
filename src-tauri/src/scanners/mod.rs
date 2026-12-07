@@ -1,4 +1,5 @@
 pub mod battlenet;
+pub mod bsg;
 pub mod ea;
 pub mod epic;
 pub mod generic;
@@ -34,6 +35,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
     let ubisoft_games = ubisoft::scan_ubisoft_games_with_cache(&known_sizes);
     let ea_games = ea::scan_ea_games_with_cache(&known_sizes);
     let battlenet_games = battlenet::scan_battlenet_games_with_cache(&known_sizes);
+    let bsg_games = bsg::scan_bsg_games_with_cache(&known_sizes);
 
     let mut new_game_ids = Vec::new();
     let mut active_installed_ids: HashSet<String> = HashSet::new();
@@ -47,6 +49,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
         .chain(ubisoft_games.into_iter())
         .chain(ea_games.into_iter())
         .chain(battlenet_games.into_iter())
+        .chain(bsg_games.into_iter())
     {
         if db.is_game_dismissed(&discovered.input).unwrap_or(false) {
             continue;
@@ -107,6 +110,7 @@ pub fn run_full_local_scan(
     let ubisoft_games = ubisoft::scan_ubisoft_games_with_cache(&known_sizes);
     let ea_games = ea::scan_ea_games_with_cache(&known_sizes);
     let battlenet_games = battlenet::scan_battlenet_games_with_cache(&known_sizes);
+    let bsg_games = bsg::scan_bsg_games_with_cache(&known_sizes);
 
     let steam_found = steam_games.len();
     let epic_found = epic_games.len();
@@ -116,6 +120,7 @@ pub fn run_full_local_scan(
     let ubisoft_found = ubisoft_games.len();
     let ea_found = ea_games.len();
     let battlenet_found = battlenet_games.len();
+    let bsg_found = bsg_games.len();
 
     let mut active_installed_ids: HashSet<String> = HashSet::new();
 
@@ -128,6 +133,7 @@ pub fn run_full_local_scan(
         .chain(ubisoft_games.into_iter())
         .chain(ea_games.into_iter())
         .chain(battlenet_games.into_iter())
+        .chain(bsg_games.into_iter())
     {
         // Clean up any previously misnamed generic custom entry inside this dedicated game's folder
         if let Some(ref install_path) = discovered.input.install_path {
@@ -182,6 +188,7 @@ pub fn run_full_local_scan(
         ubisoft_found,
         ea_found,
         battlenet_found,
+        bsg_found,
         third_party_candidates,
         total_games,
         drives_scanned,

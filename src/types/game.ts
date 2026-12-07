@@ -7,6 +7,7 @@ export type GameSource =
   | "ubisoft"
   | "ea"
   | "battlenet"
+  | "bsg"
   | "itch"
   | "custom";
 
@@ -110,6 +111,7 @@ export interface ScanSummary {
   ubisoftFound: number;
   eaFound: number;
   battlenetFound: number;
+  bsgFound?: number;
   thirdPartyCandidates: number;
   totalGames: number;
   drivesScanned: string[];

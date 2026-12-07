@@ -143,6 +143,7 @@ const CONTAINER_DIR_NAMES: &[&str] = &[
     "xbox games",
     "ubisoft games",
     "blizzard",
+    "battlestate games",
     "emulators",
     "repacks",
     "downloads",
@@ -223,6 +224,7 @@ const EXCLUDED_EXE_SUBSTRINGS: &[&str] = &[
     "ubisoftconnect",
     "eadesktop",
     "battle.net",
+    "bsglauncher",
     "python",
     "node.exe",
 ];
@@ -304,6 +306,7 @@ pub fn is_container_or_blacklisted_folder(path: &Path) -> bool {
         || full.contains("\\ubisoft game launcher\\")
         || full.contains("\\riot client\\")
         || full.contains("\\battle.net\\")
+        || full.contains("\\bsglauncher")
 }
 
 /// Returns true if an executable path is a known non-game helper/overlay/installer.

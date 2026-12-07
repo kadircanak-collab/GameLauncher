@@ -68,8 +68,9 @@ export function ScannerView() {
         <div>
           <h1 className="text-lg font-bold text-[#e6edf5]">Akıllı Oyun Tarama Merkezi</h1>
           <p className="text-xs text-[#8ea3b8] mt-1">
-            Steam, Epic Games, GOG, Xbox ve Riot kütüphaneleri doğrudan okunur; 3. parti / DRM-free
-            oyunlar oyun motoru ve SDK parmak izleriyle tespit edilir.
+            Steam, Epic Games, GOG, Xbox, Riot, Ubisoft, EA, Battle.net ve Battlestate kütüphaneleri
+            doğrudan okunur; 3. parti / DRM-free oyunlar oyun motoru ve SDK parmak izleriyle tespit
+            edilir.
           </p>
         </div>
 
@@ -166,6 +167,10 @@ export function ScannerView() {
             <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
               <div className="text-[11px] text-[#5f7489]">Battle.net</div>
               <div className="text-lg font-bold text-[#5ec8ff]">{lastScanSummary.battlenetFound ?? 0}</div>
+            </div>
+            <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
+              <div className="text-[11px] text-[#5f7489]">Battlestate</div>
+              <div className="text-lg font-bold text-[#e0b86c]">{lastScanSummary.bsgFound ?? 0}</div>
             </div>
             <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3">
               <div className="text-[11px] text-[#5f7489]">3. Parti Aday</div>

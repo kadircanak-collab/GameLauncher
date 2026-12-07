@@ -86,6 +86,8 @@ export function sourceLabel(source: string): string {
       return "EA App";
     case "battlenet":
       return "Battle.net";
+    case "bsg":
+      return "Battlestate";
     case "itch":
       return "itch.io";
     default:
@@ -111,6 +113,8 @@ export function sourceBadgeClass(source: string): string {
       return "bg-[#4a1d14]/90 text-[#ff9c7a] border-[#ff6b4a]/40";
     case "battlenet":
       return "bg-[#0d2847]/90 text-[#5ec8ff] border-[#00aeff]/40";
+    case "bsg":
+      return "bg-[#2a241b]/90 text-[#e0b86c] border-[#c49a45]/40";
     case "itch":
       return "bg-[#4a1826]/90 text-[#ff8ca4] border-[#fa5c5c]/40";
     default:
