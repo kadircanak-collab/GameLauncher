@@ -1,4 +1,6 @@
 use crate::integrations::secrets::{get_secret, KEY_STEAMGRIDDB_API};
+use crate::metadata::artwork::{score_artwork_candidate, ArtworkOption};
+use chrono::{DateTime, Datelike, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -19,6 +21,9 @@ struct SgdbResponse<T> {
 #[derive(Debug, Deserialize)]
 struct SgdbGame {
     id: i64,
+    #[serde(default)]
+    name: String,
+    release_date: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,10 +35,11 @@ pub async fn fetch_steamgriddb_assets(
     client: &Client,
     title: &str,
     steam_appid: Option<&str>,
+    year_hint: Option<i32>,
 ) -> Option<SteamGridDbAssets> {
     let api_key = get_secret(KEY_STEAMGRIDDB_API)?;
 
-    // 1. Resolve SteamGridDB game ID
+    // 1. Resolve SteamGridDB game ID (preferring exact Steam AppID, otherwise year/remake-ranked search)
     let sgdb_id: i64 = if let Some(appid) = steam_appid {
         let url = format!("https://www.steamgriddb.com/api/v2/games/steam/{appid}");
         let resp = client.get(&url).bearer_auth(&api_key).send().await.ok()?;
@@ -46,7 +52,7 @@ pub async fn fetch_steamgriddb_assets(
     } else {
         None
     }
-    .or(search_sgdb_by_title(client, &api_key, title).await)?;
+    .or(search_sgdb_by_title(client, &api_key, title, year_hint).await)?;
 
     // 2. Fetch Cover (600x900), Hero (Splash Art), and Transparent Logo in parallel
     let grid_url = format!(
@@ -73,7 +79,94 @@ pub async fn fetch_steamgriddb_assets(
     })
 }
 
-async fn search_sgdb_by_title(client: &Client, api_key: &str, title: &str) -> Option<i64> {
+/// Optional SteamGridDB candidates for the visual Artwork Picker (returns empty if user has no key).
+pub async fn search_steamgriddb_options(
+    client: &Client,
+    query: &str,
+    year_hint: Option<i32>,
+) -> Vec<ArtworkOption> {
+    let Some(api_key) = get_secret(KEY_STEAMGRIDDB_API) else {
+        return Vec::new();
+    };
+    let url = format!(
+        "https://www.steamgriddb.com/api/v2/search/autocomplete/{}",
+        urlencoding::encode(query)
+    );
+    let resp = match client.get(&url).bearer_auth(&api_key).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let Ok(parsed) = resp.json::<SgdbResponse<Vec<SgdbGame>>>().await else {
+        return Vec::new();
+    };
+    let Some(mut games) = parsed.data else {
+        return Vec::new();
+    };
+
+    games.sort_by_key(|g| {
+        let y = sgdb_release_year(g.release_date);
+        -score_artwork_candidate(query, year_hint, &g.name, y, None)
+    });
+
+    let mut handles = Vec::new();
+    for g in games.into_iter().take(3) {
+        let c = client.clone();
+        let key = api_key.clone();
+        handles.push(tokio::spawn(async move {
+            let gid = g.id;
+            let year = sgdb_release_year(g.release_date);
+            let grid_url = format!(
+                "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900&types=static&nsfw=false&humor=false"
+            );
+            let hero_url = format!(
+                "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?types=static&nsfw=false&humor=false"
+            );
+            let logo_url = format!(
+                "https://www.steamgriddb.com/api/v2/logos/game/{gid}?types=static&nsfw=false&humor=false"
+            );
+            let (cover, hero, logo) = tokio::join!(
+                fetch_first_asset(&c, &key, &grid_url),
+                fetch_first_asset(&c, &key, &hero_url),
+                fetch_first_asset(&c, &key, &logo_url),
+            );
+            ArtworkOption {
+                id: format!("sgdb:{gid}"),
+                title: g.name,
+                source: "SteamGridDB".into(),
+                release_year: year,
+                cover_url: cover,
+                hero_url: hero,
+                logo_url: logo,
+                steam_appid: None,
+            }
+        }));
+    }
+
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(opt) = h.await {
+            if opt.cover_url.is_some() || opt.hero_url.is_some() {
+                out.push(opt);
+            }
+        }
+    }
+    out
+}
+
+fn sgdb_release_year(ts: Option<i64>) -> Option<i32> {
+    let t = ts?;
+    if t <= 0 {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp(t, 0).map(|dt| dt.year())
+}
+
+async fn search_sgdb_by_title(
+    client: &Client,
+    api_key: &str,
+    title: &str,
+    year_hint: Option<i32>,
+) -> Option<i64> {
     let mut queries = vec![title.to_string()];
     if title.contains(' ') && title.split_whitespace().count() == 2 {
         queries.push(title.replace(' ', ""));
@@ -91,8 +184,19 @@ async fn search_sgdb_by_title(client: &Client, api_key: &str, title: &str) -> Op
             continue;
         };
         if parsed.success {
-            if let Some(id) = parsed.data.and_then(|d| d.into_iter().next()).map(|g| g.id) {
-                return Some(id);
+            if let Some(games) = parsed.data {
+                let best = games
+                    .into_iter()
+                    .map(|g| {
+                        let y = sgdb_release_year(g.release_date);
+                        let score = score_artwork_candidate(title, year_hint, &g.name, y, None);
+                        (score, g.id)
+                    })
+                    .filter(|(s, _)| *s >= 500)
+                    .max_by_key(|(s, _)| *s);
+                if let Some((_, id)) = best {
+                    return Some(id);
+                }
             }
         }
     }

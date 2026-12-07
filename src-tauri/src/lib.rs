@@ -382,6 +382,58 @@ async fn enrich_game_metadata(
 }
 
 #[tauri::command]
+async fn search_game_artwork(
+    query: String,
+    year_hint: Option<i32>,
+) -> Result<Vec<metadata::artwork::ArtworkOption>, String> {
+    metadata::search_artwork_for_query(&query, year_hint).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn apply_game_artwork(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+    cover_url: Option<String>,
+    hero_url: Option<String>,
+    logo_url: Option<String>,
+    cover_file_path: Option<String>,
+    hero_file_path: Option<String>,
+    lock: Option<bool>,
+) -> Result<GameRecord, String> {
+    let updated = metadata::apply_selected_artwork(
+        &state.db,
+        &game_id,
+        cover_url,
+        hero_url,
+        logo_url,
+        cover_file_path,
+        hero_file_path,
+        lock.unwrap_or(true),
+    )
+    .await?;
+    let _ = app.emit("game-metadata-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn unlock_and_refresh_artwork(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<GameRecord, String> {
+    state.db.set_artwork_locked(&game_id, false)?;
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Oyun bulunamadı".to_string())?;
+    let updated = metadata::enrich_game(&state.db, &game).await?;
+    let _ = app.emit("game-metadata-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
 async fn enrich_missing_metadata(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -790,6 +842,9 @@ pub fn run() {
             open_game_folder,
             recalculate_disk_size,
             enrich_game_metadata,
+            search_game_artwork,
+            apply_game_artwork,
+            unlock_and_refresh_artwork,
             enrich_missing_metadata,
             get_secret_status,
             save_api_keys,

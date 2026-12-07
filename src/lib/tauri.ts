@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ArtworkOption,
   ConnectedAccount,
   GameRecord,
   PlaySession,
@@ -73,6 +74,34 @@ export const api = {
 
   enrichGameMetadata: (gameId: string) =>
     invoke<GameRecord>("enrich_game_metadata", { gameId }),
+
+  searchGameArtwork: (query: string, yearHint?: number | null) =>
+    invoke<ArtworkOption[]>("search_game_artwork", {
+      query,
+      yearHint: yearHint ?? null,
+    }),
+
+  applyGameArtwork: (params: {
+    gameId: string;
+    coverUrl?: string | null;
+    heroUrl?: string | null;
+    logoUrl?: string | null;
+    coverFilePath?: string | null;
+    heroFilePath?: string | null;
+    lock?: boolean;
+  }) =>
+    invoke<GameRecord>("apply_game_artwork", {
+      gameId: params.gameId,
+      coverUrl: params.coverUrl ?? null,
+      heroUrl: params.heroUrl ?? null,
+      logoUrl: params.logoUrl ?? null,
+      coverFilePath: params.coverFilePath ?? null,
+      heroFilePath: params.heroFilePath ?? null,
+      lock: params.lock ?? true,
+    }),
+
+  unlockAndRefreshArtwork: (gameId: string) =>
+    invoke<GameRecord>("unlock_and_refresh_artwork", { gameId }),
 
   enrichMissingMetadata: (limit = 20, forceArtwork = false, onlyIds?: string[]) =>
     invoke<number>("enrich_missing_metadata", {

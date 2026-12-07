@@ -48,6 +48,7 @@ fn map_game_row(row: &Row) -> rusqlite::Result<GameRecord> {
             developer: row.get(32)?,
             updated_at: row.get(33)?,
             estimated_size_bytes: row.get(34)?,
+            artwork_locked: row.get::<_, Option<i64>>(35)?.unwrap_or(0) != 0,
         },
     })
 }
@@ -62,7 +63,7 @@ const SELECT_GAME_JOIN: &str = r#"
         m.hero_url, m.hero_local_path, m.logo_url, m.logo_local_path,
         m.metacritic_score, m.metacritic_url, m.hltb_main_hours, m.hltb_extra_hours,
         m.genres_json, m.hltb_completionist_hours, m.summary, m.release_date,
-        m.developer, m.updated_at, m.estimated_size_bytes
+        m.developer, m.updated_at, m.estimated_size_bytes, m.artwork_locked
     FROM games g
     LEFT JOIN game_metadata m ON m.game_id = g.id
 "#;
@@ -403,12 +404,12 @@ impl Database {
             UPDATE game_metadata SET
                 steamgriddb_id = COALESCE(?2, steamgriddb_id),
                 igdb_id = COALESCE(?3, igdb_id),
-                cover_url = COALESCE(?4, cover_url),
-                cover_local_path = COALESCE(?5, cover_local_path),
-                hero_url = COALESCE(?6, hero_url),
-                hero_local_path = COALESCE(?7, hero_local_path),
-                logo_url = COALESCE(?8, logo_url),
-                logo_local_path = COALESCE(?9, logo_local_path),
+                cover_url = CASE WHEN artwork_locked = 1 THEN cover_url ELSE COALESCE(?4, cover_url) END,
+                cover_local_path = CASE WHEN artwork_locked = 1 THEN cover_local_path ELSE COALESCE(?5, cover_local_path) END,
+                hero_url = CASE WHEN artwork_locked = 1 THEN hero_url ELSE COALESCE(?6, hero_url) END,
+                hero_local_path = CASE WHEN artwork_locked = 1 THEN hero_local_path ELSE COALESCE(?7, hero_local_path) END,
+                logo_url = CASE WHEN artwork_locked = 1 THEN logo_url ELSE COALESCE(?8, logo_url) END,
+                logo_local_path = CASE WHEN artwork_locked = 1 THEN logo_local_path ELSE COALESCE(?9, logo_local_path) END,
                 metacritic_score = COALESCE(?10, metacritic_score),
                 metacritic_url = COALESCE(?11, metacritic_url),
                 hltb_main_hours = COALESCE(?12, hltb_main_hours),
@@ -447,6 +448,77 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
+        Ok(())
+    }
+
+    /// Explicitly sets user-selected artwork (from the 1-click Visual Artwork Picker or local file)
+    /// and optionally locks it (`artwork_locked = 1`) so future background scans never overwrite it.
+    pub fn set_custom_artwork(
+        &self,
+        game_id: &str,
+        cover_url: Option<String>,
+        cover_local_path: Option<String>,
+        hero_url: Option<String>,
+        hero_local_path: Option<String>,
+        logo_url: Option<String>,
+        logo_local_path: Option<String>,
+        replace_cover: bool,
+        replace_hero: bool,
+        replace_logo: bool,
+        locked: bool,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+            params![game_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            r#"
+            UPDATE game_metadata SET
+                cover_url = CASE WHEN ?8 = 1 THEN ?2 ELSE cover_url END,
+                cover_local_path = CASE WHEN ?8 = 1 THEN ?3 ELSE cover_local_path END,
+                hero_url = CASE WHEN ?9 = 1 THEN ?4 ELSE hero_url END,
+                hero_local_path = CASE WHEN ?9 = 1 THEN ?5 ELSE hero_local_path END,
+                logo_url = CASE WHEN ?10 = 1 THEN ?6 ELSE logo_url END,
+                logo_local_path = CASE WHEN ?10 = 1 THEN ?7 ELSE logo_local_path END,
+                artwork_locked = ?11,
+                updated_at = ?12
+            WHERE game_id = ?1
+            "#,
+            params![
+                game_id,
+                cover_url,
+                cover_local_path,
+                hero_url,
+                hero_local_path,
+                logo_url,
+                logo_local_path,
+                if replace_cover { 1 } else { 0 },
+                if replace_hero { 1 } else { 0 },
+                if replace_logo { 1 } else { 0 },
+                if locked { 1 } else { 0 },
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_artwork_locked(&self, game_id: &str, locked: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO game_metadata (game_id) VALUES (?1)",
+            params![game_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE game_metadata SET artwork_locked = ?2 WHERE game_id = ?1",
+            params![game_id, if locked { 1 } else { 0 }],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

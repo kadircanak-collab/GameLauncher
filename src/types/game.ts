@@ -30,7 +30,19 @@ export interface GameMetadata {
   releaseDate: string | null;
   developer: string | null;
   estimatedSizeBytes: number | null;
+  artworkLocked?: boolean;
   updatedAt: string | null;
+}
+
+export interface ArtworkOption {
+  id: string;
+  title: string;
+  source: string;
+  releaseYear: number | null;
+  coverUrl: string | null;
+  heroUrl: string | null;
+  logoUrl: string | null;
+  steamAppid: string | null;
 }
 
 export interface GameRecord {

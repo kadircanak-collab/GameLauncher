@@ -21,6 +21,7 @@ pub struct GameMetadata {
     pub release_date: Option<String>,
     pub developer: Option<String>,
     pub estimated_size_bytes: Option<i64>,
+    pub artwork_locked: bool,
     pub updated_at: Option<String>,
 }
 

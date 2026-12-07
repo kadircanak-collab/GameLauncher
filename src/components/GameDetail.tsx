@@ -8,6 +8,7 @@ import {
   FolderOpen,
   HardDrive,
   Heart,
+  Image as ImageIcon,
   Pencil,
   Play,
   RefreshCw,
@@ -30,6 +31,7 @@ import {
 import { api } from "../lib/tauri";
 import { useLauncherStore } from "../stores/useLauncherStore";
 import type { GameRecord, PlaySession } from "../types/game";
+import { ArtworkPickerModal } from "./ArtworkPickerModal";
 import { EditGameModal } from "./EditGameModal";
 
 interface Props {
@@ -53,6 +55,7 @@ export function GameDetail({ game }: Props) {
 
   const [sessions, setSessions] = useState<PlaySession[]>([]);
   const [showEdit, setShowEdit] = useState(false);
+  const [showArtworkPicker, setShowArtworkPicker] = useState(false);
   const [heroStage, setHeroStage] = useState<0 | 1 | 2>(0);
   const [logoStage, setLogoStage] = useState<0 | 1 | 2>(0);
   const [coverStage, setCoverStage] = useState<0 | 1 | 2>(0);
@@ -350,6 +353,15 @@ export function GameDetail({ game }: Props) {
           </button>
 
           <button
+            onClick={() => setShowArtworkPicker(true)}
+            title="Sıfır API ile farklı sürüm veya kapak/arka plan seç"
+            className="px-3 py-2 rounded-md bg-[#172029] hover:bg-[#1e2a36] border border-[#232f3d] text-xs font-medium text-[#c5d5e6] flex items-center gap-1.5 transition-all active:scale-[0.98] cursor-pointer"
+          >
+            <ImageIcon className="w-3.5 h-3.5 text-[#3898db]" />
+            Görsel Seç
+          </button>
+
+          <button
             disabled={isEnriching}
             onClick={() => enrichSingleGame(game.id)}
             title="Kapak, Splash Art, HowLongToBeat ve Metacritic verilerini yenile"
@@ -552,6 +564,9 @@ export function GameDetail({ game }: Props) {
       </div>
 
       {showEdit && <EditGameModal game={game} onClose={() => setShowEdit(false)} />}
+      {showArtworkPicker && (
+        <ArtworkPickerModal game={game} onClose={() => setShowArtworkPicker(false)} />
+      )}
     </div>
   );
 }

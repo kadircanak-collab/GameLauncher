@@ -73,6 +73,7 @@ pub async fn fetch_metacritic_and_details(
     client: &Client,
     title: &str,
     steam_appid: Option<&str>,
+    year_hint: Option<i32>,
 ) -> Option<(GameMetadata, Option<String>)> {
     let mut meta = GameMetadata::default();
     let mut official_steam_name: Option<String> = None;
@@ -80,7 +81,7 @@ pub async fn fetch_metacritic_and_details(
     // 1. Fetch Steam Store details AND direct Metacritic backend concurrently
     let resolved_appid: Option<String> = match steam_appid {
         Some(id) => Some(id.to_string()),
-        None => resolve_steam_appid(client, title).await,
+        None => resolve_steam_appid(client, title, year_hint).await,
     };
 
     let (steam_res, direct_mc) = tokio::join!(
@@ -245,14 +246,17 @@ async fn fetch_metacritic_direct(client: &Client, title: &str) -> Option<(i32, S
     None
 }
 
-async fn resolve_steam_appid(client: &Client, title: &str) -> Option<String> {
+async fn resolve_steam_appid(
+    client: &Client,
+    title: &str,
+    year_hint: Option<i32>,
+) -> Option<String> {
     let mut queries = vec![title.to_string()];
     if title.contains(' ') && title.split_whitespace().count() == 2 {
         queries.push(title.replace(' ', ""));
     }
 
     let target_norm = normalize_title(title);
-    let target_compact = target_norm.replace(' ', "");
     if target_norm.len() < 2 {
         return None;
     }
@@ -273,32 +277,64 @@ async fn resolve_steam_appid(client: &Client, title: &str) -> Option<String> {
             continue;
         };
 
-        let mut best: Option<(i32, u64)> = None;
-        for item in items {
-            let cand_norm = normalize_title(&item.name);
-            let cand_compact = cand_norm.replace(' ', "");
-            let score = if cand_norm == target_norm || cand_compact == target_compact {
-                100
-            } else if cand_norm.starts_with(&target_norm) || target_norm.starts_with(&cand_norm) {
-                let diff = (cand_norm.len() as i32 - target_norm.len() as i32).abs();
-                (85 - diff * 2).max(0)
-            } else {
-                let t_words: Vec<&str> = target_norm.split_whitespace().collect();
-                let c_words: Vec<&str> = cand_norm.split_whitespace().collect();
-                let common = t_words.iter().filter(|w| c_words.contains(w)).count();
-                let max_len = t_words.len().max(c_words.len()).max(1);
-                ((common * 100) / max_len) as i32
-            };
+        // Pre-filter strong title matches first
+        let mut contenders: Vec<(i32, SteamSearchItem)> = items
+            .into_iter()
+            .map(|item| {
+                let title_year = crate::metadata::artwork::extract_year_from_text(&item.name);
+                let base_score = crate::metadata::artwork::score_artwork_candidate(
+                    title,
+                    year_hint,
+                    &item.name,
+                    title_year,
+                    Some(item.id),
+                );
+                (base_score, item)
+            })
+            .filter(|(s, _)| *s >= 720)
+            .collect();
 
-            if score >= 75 {
-                if best.map(|(bs, _)| score > bs).unwrap_or(true) {
-                    best = Some((score, item.id));
-                }
-            }
+        if contenders.is_empty() {
+            continue;
         }
 
-        if let Some((_, id)) = best {
-            return Some(id.to_string());
+        contenders.sort_by(|a, b| b.0.cmp(&a.0));
+
+        // When multiple Steam entries match closely (e.g. `Resident Evil 4` 2005 vs 2023 remake,
+        // `Dead Space` 2008 vs 2023 remake), inspect their real Steam release years concurrently!
+        let top_n = contenders.len().min(3);
+        if top_n >= 2 {
+            let mut handles = Vec::with_capacity(top_n);
+            for (_, item) in contenders.into_iter().take(top_n) {
+                let c = client.clone();
+                let t = title.to_string();
+                handles.push(tokio::spawn(async move {
+                    let year = crate::metadata::artwork::fetch_steam_release_year(&c, item.id)
+                        .await
+                        .or_else(|| crate::metadata::artwork::extract_year_from_text(&item.name));
+                    let final_score = crate::metadata::artwork::score_artwork_candidate(
+                        &t,
+                        year_hint,
+                        &item.name,
+                        year,
+                        Some(item.id),
+                    );
+                    (final_score, item.id)
+                }));
+            }
+            let mut best: Option<(i32, u64)> = None;
+            for h in handles {
+                if let Ok((sc, id)) = h.await {
+                    if best.map(|(bs, _)| sc > bs).unwrap_or(true) {
+                        best = Some((sc, id));
+                    }
+                }
+            }
+            if let Some((_, id)) = best {
+                return Some(id.to_string());
+            }
+        } else {
+            return Some(contenders[0].1.id.to_string());
         }
     }
 

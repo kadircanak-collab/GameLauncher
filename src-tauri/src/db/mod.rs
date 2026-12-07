@@ -157,6 +157,10 @@ impl Database {
             "ALTER TABLE game_metadata ADD COLUMN estimated_size_bytes INTEGER",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE game_metadata ADD COLUMN artwork_locked INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(())
     }
