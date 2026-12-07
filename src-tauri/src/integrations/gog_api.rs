@@ -6,6 +6,7 @@ use crate::integrations::secrets::{
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::HashSet;
 
 const GOG_CLIENT_ID: &str = "46899977096215655";
 const GOG_CLIENT_SECRET: &str = "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
@@ -40,6 +41,8 @@ struct GogProduct {
     image: Option<String>,
     #[serde(rename = "isGame")]
     is_game: Option<bool>,
+    #[serde(rename = "isDlc")]
+    is_dlc: Option<bool>,
 }
 
 pub async fn connect_and_sync_gog(
@@ -105,6 +108,7 @@ pub async fn connect_and_sync_gog(
     let mut fetched = 0usize;
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut kept_ids = HashSet::new();
 
     loop {
         let url = format!(
@@ -127,7 +131,7 @@ pub async fn connect_and_sync_gog(
             .map_err(|e| format!("GOG yanıtı okunamadı: {e}"))?;
 
         for prod in payload.products {
-            if prod.is_game == Some(false) {
+            if prod.is_game == Some(false) || prod.is_dlc == Some(true) {
                 continue;
             }
             let title = prod
@@ -145,6 +149,16 @@ pub async fn connect_and_sync_gog(
                 || lower.contains("goodie pack")
                 || lower.contains("soundtrack")
                 || lower.contains("artbook")
+                || lower.contains("bonus content")
+                || lower.contains("wallpapers")
+                || lower.contains("season pass")
+                || lower.contains("dedicated server")
+                || lower.contains("test server")
+                || lower.contains("modkit")
+                || lower.contains("redkit")
+                || lower.contains("playtest")
+                || lower.ends_with(" demo")
+                || lower.ends_with(" beta")
                 || lower.ends_with(" ost")
             {
                 continue;
@@ -173,8 +187,9 @@ pub async fn connect_and_sync_gog(
 
             fetched += 1;
             let (game_id, inserted) = db.upsert_game(&input)?;
+            kept_ids.insert(game_id.clone());
             if galaxy_secs > 0 {
-                let _ = db.apply_platform_playtime(
+                let _ = db.apply_platform_playtime_max(
                     "gog",
                     &ext_id,
                     galaxy_secs,
@@ -222,6 +237,10 @@ pub async fn connect_and_sync_gog(
             break;
         }
         page += 1;
+    }
+
+    if fetched > 0 {
+        let _ = db.purge_uninstalled_source_except("gog", &kept_ids);
     }
 
     let now = Utc::now().to_rfc3339();

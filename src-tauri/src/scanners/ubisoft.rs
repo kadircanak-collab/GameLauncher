@@ -144,6 +144,12 @@ fn build_ubisoft_game(
     install_path: &Path,
     known_sizes: &HashMap<String, i64>,
 ) -> Option<DiscoveredGame> {
+    // Skip Steam/Epic-installed Ubisoft games so their Steam/Epic launch URI is never hijacked
+    let lower_path = install_path.to_string_lossy().to_lowercase();
+    if lower_path.contains("\\steamapps\\common\\") || install_path.join(".egstore").is_dir() {
+        return None;
+    }
+
     let install_str = install_path.to_string_lossy().to_string();
     let cache_key = install_str.trim_end_matches(['\\', '/']).to_lowercase();
     let disk_size = known_sizes

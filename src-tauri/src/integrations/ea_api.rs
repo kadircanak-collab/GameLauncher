@@ -72,12 +72,13 @@ pub async fn connect_and_sync_ea(
     // 1. Fetch EA user profile (PID + EA ID display name)
     let (pid_id, display_name) = fetch_ea_identity(&client, &token).await?;
 
-    // 2. Fetch owned games via modern EA App Juno GraphQL (falling back cleanly if schema varies)
-    let owned = match fetch_ea_juno_owned_games(&client, &token).await {
-        Ok(list) if !list.is_empty() => list,
-        _ => fetch_ea_origin_entitlements(&client, &token, &pid_id)
-            .await
-            .unwrap_or_default(),
+    // 2. Fetch owned EA-native PC games via modern EA App Juno GraphQL (falling back cleanly to Origin API)
+    let (owned, query_succeeded) = match fetch_ea_juno_owned_games(&client, &token).await {
+        Ok(list) => (list, true),
+        Err(_) => match fetch_ea_origin_entitlements(&client, &token, &pid_id).await {
+            Ok(list) => (list, true),
+            Err(_) => (Vec::new(), false),
+        },
     };
 
     let mut fetched = 0usize;
@@ -93,6 +94,15 @@ pub async fn connect_and_sync_ea(
         }
         let dedup_key = title.to_lowercase();
         if !seen_slugs.insert(dedup_key) {
+            continue;
+        }
+
+        // Skip uninstalled EA ghosts if this exact title is already installed on another store (Steam/Epic/Xbox)
+        let norm_title = crate::db::models::normalize_title(&title);
+        if db
+            .has_installed_title_on_other_source("ea", &norm_title)
+            .unwrap_or(false)
+        {
             continue;
         }
 
@@ -124,7 +134,7 @@ pub async fn connect_and_sync_ea(
         kept_ids.insert(game_id);
 
         if item.playtime_secs > 0 {
-            let _ = db.apply_platform_playtime("ea", &item.offer_id, item.playtime_secs, None);
+            let _ = db.apply_platform_playtime_max("ea", &item.offer_id, item.playtime_secs, None);
         }
 
         if inserted {
@@ -134,7 +144,7 @@ pub async fn connect_and_sync_ea(
         }
     }
 
-    if fetched > 0 {
+    if query_succeeded {
         let _ = db.purge_uninstalled_source_except("ea", &kept_ids);
     }
 
@@ -221,11 +231,15 @@ async fn fetch_ea_juno_owned_games(
     client: &Client,
     token: &str,
 ) -> Result<Vec<EaOwnedGame>, String> {
+    // Strictly request ONLY native EA storefront entitlements (never STEAM / EPIC linked games)
+    // and avoid invalid nested fields like `recentGames` inside `ownedGameProducts` that cause GraphQL rejection.
     let queries = [
-        r#"query GetOwnedGames { me { ownedGameProducts(storefronts: [EA, STEAM, EPIC]) { items { originOfferId product { id name gameSlug } recentGames { totalPlayTimeSeconds } } } } }"#,
-        r#"query GetOwnedGames { me { ownedGameProducts(storefronts: [EA, STEAM, EPIC]) { gameSlug name originOfferId recentGames { totalPlayTimeSeconds } } } }"#,
-        r#"query GetOwnedGames { me { ownedGameProducts { gameSlug name originOfferId } } }"#,
+        r#"query GetOwnedGames { me { ownedGameProducts(storefronts: [EA]) { items { originOfferId product { id name gameSlug baseItem { gameType } } } } } }"#,
+        r#"query GetOwnedGames { me { ownedGameProducts(storefronts: [EA]) { items { originOfferId product { id name gameSlug } } } } }"#,
+        r#"query GetOwnedGames { me { ownedGameProducts(storefronts: [EA]) { originOfferId name gameSlug } } }"#,
     ];
+
+    let mut any_valid_response = false;
 
     for query in queries {
         let resp = match client
@@ -244,10 +258,35 @@ async fn fetch_ea_juno_owned_games(
         let Ok(val) = resp.json::<serde_json::Value>().await else {
             continue;
         };
-        let games = extract_juno_games_from_json(&val);
-        if !games.is_empty() {
-            return Ok(games);
+
+        // If GraphQL returned schema/field errors AND no `data.me.ownedGameProducts`, try next query shape
+        let has_errors = val
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let has_owned_node = val
+            .get("data")
+            .and_then(|d| d.get("me"))
+            .and_then(|m| m.get("ownedGameProducts"))
+            .map(|n| !n.is_null())
+            .unwrap_or(false);
+
+        if has_errors && !has_owned_node {
+            continue;
         }
+        if has_owned_node {
+            any_valid_response = true;
+            let games = extract_juno_games_from_json(&val);
+            if !games.is_empty() {
+                return Ok(games);
+            }
+        }
+    }
+
+    if any_valid_response {
+        // Juno succeeded cleanly and user genuinely has 0 EA-storefront games
+        return Ok(Vec::new());
     }
 
     Err("Juno GraphQL sonuç döndürmedi".into())
@@ -272,6 +311,18 @@ fn extract_juno_games_from_json(val: &serde_json::Value) -> Vec<EaOwnedGame> {
 
     for item in arr {
         let prod = item.get("product").unwrap_or(item);
+        // Reject DLC / Expansion / Trial / Currency items when `baseItem.gameType` is provided
+        if let Some(game_type) = prod
+            .get("baseItem")
+            .and_then(|b| b.get("gameType"))
+            .and_then(|v| v.as_str())
+        {
+            let gt = game_type.to_uppercase();
+            if !gt.is_empty() && gt != "BASE_GAME" && gt != "FULL_GAME" && gt != "GAME" {
+                continue;
+            }
+        }
+
         let title = prod
             .get("name")
             .or_else(|| prod.get("title"))
@@ -293,11 +344,22 @@ fn extract_juno_games_from_json(val: &serde_json::Value) -> Vec<EaOwnedGame> {
             .unwrap_or("")
             .trim()
             .to_string();
+
+        // Reject Steam/Epic linked offer IDs if any slip through
+        let offer_lower = offer_id.to_lowercase();
+        if offer_lower.contains("steam") || offer_lower.contains("epic") {
+            continue;
+        }
+
         let playtime_secs = item
             .get("recentGames")
             .and_then(|rg| {
                 rg.get("totalPlayTimeSeconds")
-                    .or_else(|| rg.as_array().and_then(|a| a.first()).and_then(|x| x.get("totalPlayTimeSeconds")))
+                    .or_else(|| {
+                        rg.as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|x| x.get("totalPlayTimeSeconds"))
+                    })
             })
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
@@ -338,6 +400,10 @@ async fn fetch_ea_origin_entitlements(
     let mut out = Vec::new();
     if let Some(arr) = val.get("entitlements").and_then(|v| v.as_array()) {
         for ent in arr {
+            let status = ent.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if !status.is_empty() && !status.eq_ignore_ascii_case("ACTIVE") {
+                continue;
+            }
             let offer_type = ent
                 .get("offerType")
                 .and_then(|v| v.as_str())
@@ -351,37 +417,74 @@ async fn fetch_ea_origin_entitlements(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let offer_path = ent
-                .get("offerPath")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            // Extract human-readable slug from offerPath like "/star-wars-jedi-fallen-order/..."
-            let title_guess = offer_path
-                .split('/')
-                .find(|seg| !seg.trim().is_empty())
-                .map(|seg| {
-                    seg.split('-')
-                        .map(|w| {
-                            let mut c = w.chars();
-                            match c.next() {
-                                None => String::new(),
-                                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-            if !title_guess.is_empty() && !offer_id.is_empty() {
+            if offer_id.is_empty() {
+                continue;
+            }
+            // Exclude Steam / Epic third-party entitlements recorded in EA's entitlement store
+            let source_hint = format!(
+                "{} {} {}",
+                ent.get("entitlementSource").and_then(|v| v.as_str()).unwrap_or(""),
+                ent.get("entitlementTag").and_then(|v| v.as_str()).unwrap_or(""),
+                offer_id
+            )
+            .to_lowercase();
+            if source_hint.contains("steam") || source_hint.contains("epic") {
+                continue;
+            }
+
+            // Resolve official display title from EA's public catalog endpoint first, fallback to slug
+            let official_title = fetch_origin_public_offer_title(client, &offer_id).await;
+            let title = official_title.unwrap_or_else(|| {
+                let offer_path = ent
+                    .get("offerPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                offer_path
+                    .split('/')
+                    .find(|seg| !seg.trim().is_empty())
+                    .map(|seg| {
+                        seg.split('-')
+                            .map(|w| {
+                                let mut c = w.chars();
+                                match c.next() {
+                                    None => String::new(),
+                                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            });
+
+            if !title.is_empty() {
                 out.push(EaOwnedGame {
                     offer_id,
-                    title: title_guess,
+                    title,
                     playtime_secs: 0,
                 });
             }
         }
     }
     Ok(out)
+}
+
+async fn fetch_origin_public_offer_title(client: &Client, offer_id: &str) -> Option<String> {
+    let url = format!(
+        "https://api1.origin.com/ecommerce2/public/{}/en_US",
+        urlencoding::encode(offer_id)
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    val.get("i18n")
+        .and_then(|i| i.get("displayName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
 }
 
 fn clean_ea_title(raw: &str) -> String {
@@ -405,6 +508,8 @@ fn is_ea_non_game_title(title: &str) -> bool {
         || lower.contains("closed beta")
         || lower.contains("open beta")
         || lower.contains("playtest")
+        || lower.contains("season pass")
+        || lower.contains("expansion pack")
 }
 
 #[cfg(test)]
@@ -412,7 +517,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_juno_games_shapes() {
+    fn test_extract_juno_games_shapes_and_filters() {
         let sample = serde_json::json!({
             "data": {
                 "me": {
@@ -420,8 +525,27 @@ mod tests {
                         "items": [
                             {
                                 "originOfferId": "Origin.OFR.50.0004628",
-                                "product": { "name": "STAR WARS Jedi: Fallen Order™", "gameSlug": "star-wars-jedi-fallen-order" },
-                                "recentGames": { "totalPlayTimeSeconds": 7200 }
+                                "product": {
+                                    "name": "STAR WARS Jedi: Fallen Order™",
+                                    "gameSlug": "star-wars-jedi-fallen-order",
+                                    "baseItem": { "gameType": "BASE_GAME" }
+                                }
+                            },
+                            {
+                                "originOfferId": "Origin.OFR.50.9999999",
+                                "product": {
+                                    "name": "STAR WARS Jedi: Fallen Order Deluxe Upgrade",
+                                    "gameSlug": "swjfo-dlc",
+                                    "baseItem": { "gameType": "EXPANSION" }
+                                }
+                            },
+                            {
+                                "originOfferId": "Origin.OFR.50.STEAM.1234",
+                                "product": {
+                                    "name": "It Takes Two (Steam)",
+                                    "gameSlug": "it-takes-two",
+                                    "baseItem": { "gameType": "BASE_GAME" }
+                                }
                             }
                         ]
                     }
@@ -431,6 +555,6 @@ mod tests {
         let games = extract_juno_games_from_json(&sample);
         assert_eq!(games.len(), 1);
         assert_eq!(clean_ea_title(&games[0].title), "STAR WARS Jedi: Fallen Order");
-        assert_eq!(games[0].playtime_secs, 7200);
+        assert_eq!(games[0].offer_id, "Origin.OFR.50.0004628");
     }
 }

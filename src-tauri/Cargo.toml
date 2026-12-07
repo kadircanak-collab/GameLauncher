@@ -1,6 +1,6 @@
 [package]
 name = "game-launcher"
-version = "0.2.9"
+version = "0.2.11"
 description = "Windows için düşük kaynak tüketimli, Steam benzeri oyun launcher"
 authors = ["GameLauncher"]
 edition = "2021"
@@ -38,11 +38,11 @@ winreg = "0.55"
 
 [profile.dev]
 debug = false
-incremental = false
+incremental = true
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = "s"
 strip = true

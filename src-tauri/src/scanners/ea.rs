@@ -120,9 +120,15 @@ pub fn scan_ea_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Disco
     for (dir, reg_title) in candidate_dirs {
         let norm_path = dir
             .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .trim_end_matches('\\')
             .to_lowercase();
         if norm_path.is_empty() || !seen_paths.insert(norm_path.clone()) {
+            continue;
+        }
+
+        // Never hijack EA games owned/installed via Steam or Epic Games Store
+        if norm_path.contains("\\steamapps\\common\\") || dir.join(".egstore").is_dir() {
             continue;
         }
 

@@ -170,7 +170,7 @@ export function SettingsView() {
       await Promise.all([refreshAccounts(), refreshGames()]);
       showToast(
         "success",
-        `Xbox / Microsoft bağlandı: ${res.gamesFetched} oyun (${res.gamesAdded} yeni) ve resmi oynama süreleri çekildi.`
+        `Xbox / Microsoft Store bağlandı: sahip olduğun ${res.gamesFetched} PC oyunu (${res.gamesAdded} yeni) senkronize edildi.`
       );
       enrichAllMissing(false);
     } catch (err) {
@@ -187,11 +187,30 @@ export function SettingsView() {
       await Promise.all([refreshAccounts(), refreshGames()]);
       showToast(
         "success",
-        `Xbox senkronize edildi: ${res.gamesFetched} oyun (${res.gamesAdded} yeni).`
+        `Xbox senkronize edildi: sahip olduğun ${res.gamesFetched} PC oyunu (${res.gamesAdded} yeni).`
       );
       enrichAllMissing(false);
     } catch (err) {
-      showToast("error", String(err));
+      const msg = String(err);
+      if (msg.includes("XBOX_REAUTH_REQUIRED")) {
+        showToast(
+          "info",
+          "Yalnızca sahip olduğun Xbox oyunlarını çekmek için tek seferlik Microsoft girişi açılıyor..."
+        );
+        try {
+          const res = await api.loginXboxOAuth();
+          await Promise.all([refreshAccounts(), refreshGames()]);
+          showToast(
+            "success",
+            `Xbox güncellendi: sahip olduğun ${res.gamesFetched} PC oyunu (${res.gamesAdded} yeni) senkronize edildi.`
+          );
+          enrichAllMissing(false);
+        } catch (loginErr) {
+          showToast("error", String(loginErr));
+        }
+      } else {
+        showToast("error", msg);
+      }
     } finally {
       setBusyProvider(null);
     }
@@ -618,9 +637,10 @@ export function SettingsView() {
               </div>
             ) : (
               <p className="text-xs text-[#8ea3b8] leading-relaxed">
-                Resmi <strong className="text-[#e6edf5]">Microsoft / Xbox Live OAuth2</strong> ile
-                bağlan; Xbox &amp; PC Game Pass oyun geçmişin ve resmi oynama sürelerin otomatik
-                çekilir.
+                Resmi <strong className="text-[#e6edf5]">Microsoft Store Collections</strong> ile
+                bağlan; eski Game Pass geçmişi değil yalnızca{" "}
+                <strong className="text-[#e6edf5]">kalıcı olarak sahip olduğun</strong> PC oyunları
+                ve oynama sürelerin çekilir.
               </p>
             )}
           </div>
@@ -1052,7 +1072,7 @@ export function SettingsView() {
               <Download className="w-4 h-4 text-[#3898db]" />
               <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
               <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
-                v{updateInfo?.currentVersion ?? "0.2.9"}
+                v{updateInfo?.currentVersion ?? "0.2.11"}
               </span>
               {updateInfo?.updateAvailable && (
                 <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">

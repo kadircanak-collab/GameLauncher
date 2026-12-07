@@ -177,14 +177,52 @@ pub struct RunningGameStatus {
 }
 
 pub fn normalize_title(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    let cleaned: String = lower
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
-        .collect();
-    cleaned
+    let mut folded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            // Strip apostrophes completely so "Assassin's" == "Assassins"
+            '\'' | '\u{2018}' | '\u{2019}' | '`' => continue,
+            // Fold common Latin diacritics so "Ragnarök" == "Ragnarok"
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+                folded.push('a')
+            }
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => folded.push('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'ı' | 'İ' | 'Í' | 'Ì' | 'Î' | 'Ï' => folded.push('i'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
+                folded.push('o')
+            }
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => folded.push('u'),
+            'ç' | 'Ç' => folded.push('c'),
+            'ñ' | 'Ñ' => folded.push('n'),
+            'ğ' | 'Ğ' => folded.push('g'),
+            'ş' | 'Ş' => folded.push('s'),
+            'ß' => folded.push_str("ss"),
+            '™' | '®' | '©' => folded.push(' '),
+            c if c.is_ascii_alphanumeric() => folded.push(c.to_ascii_lowercase()),
+            _ => folded.push(' '),
+        }
+    }
+
+    folded
         .split_whitespace()
-        .filter(|w| !matches!(*w, "tm" | "edition" | "game" | "goty"))
+        .filter(|w| {
+            !matches!(
+                *w,
+                "tm"
+                    | "edition"
+                    | "standard"
+                    | "deluxe"
+                    | "gold"
+                    | "ultimate"
+                    | "complete"
+                    | "base"
+                    | "digital"
+                    | "game"
+                    | "goty"
+                    | "pc"
+                    | "windows"
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }

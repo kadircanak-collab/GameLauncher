@@ -2,11 +2,14 @@ use crate::integrations::battlenet_api::BattleNetWebSyncPayload;
 use crate::integrations::ea_api::{EA_LOGIN_URL, EA_TOKEN_URL};
 use crate::integrations::epic_api::EPIC_AUTH_URL;
 use crate::integrations::gog_api::GOG_AUTH_URL;
-use crate::integrations::xbox_api::XBOX_AUTH_URL;
+use crate::integrations::xbox_api::{
+    poll_xbox_device_code, start_xbox_device_code, XboxOAuthTokens,
+};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -158,6 +161,9 @@ pub async fn run_epic_oauth_popup(app: AppHandle) -> Result<String, String> {
         .incognito(true)
         .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
         .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
             let url_str = payload.url().as_str();
             if url_str.starts_with("https://www.epicgames.com/id/api/redirect") {
                 let js = format!(
@@ -270,41 +276,37 @@ pub async fn run_gog_oauth_popup(app: AppHandle) -> Result<String, String> {
     Ok(code)
 }
 
-/// Opens an isolated, incognito native WebView popup for official Microsoft / Xbox Live OAuth2 login.
-/// Intercepts the one-time authorization code directly in Rust memory on redirect.
-pub async fn run_xbox_oauth_popup(app: AppHandle) -> Result<String, String> {
-    let (code_tx, code_rx) = oneshot::channel::<String>();
+/// Opens an isolated, incognito native WebView popup for official Microsoft / Xbox login using
+/// xbox.com's OAuth 2.0 Device Code flow (required by Microsoft Store Collections API to return
+/// ONLY permanently owned games instead of played title history).
+/// The verification URL pre-fills the one-time code (`?otc=`) automatically; Rust polls for token
+/// approval in the background and closes the popup the instant sign-in completes.
+pub async fn run_xbox_oauth_popup(app: AppHandle) -> Result<XboxOAuthTokens, String> {
+    let client = Client::builder()
+        .user_agent("GameLauncher/0.2")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let dc = start_xbox_device_code(&client).await?;
+    let auth_link = dc.link_with_code();
+
     let (close_tx, close_rx) = oneshot::channel::<()>();
-    let code_tx = Arc::new(Mutex::new(Some(code_tx)));
     let close_tx = Arc::new(Mutex::new(Some(close_tx)));
 
     close_existing_popup(&app, "auth-xbox");
 
-    let parsed_url = XBOX_AUTH_URL
+    let parsed_url = auth_link
         .parse()
         .map_err(|e| format!("Xbox OAuth URL hatası: {e}"))?;
 
-    let code_tx_nav = Arc::clone(&code_tx);
+    let title = format!("Xbox / Microsoft ile Güvenli Giriş — Kod: {}", dc.user_code);
     let popup = WebviewWindowBuilder::new(&app, "auth-xbox", WebviewUrl::External(parsed_url))
-        .title("Xbox / Microsoft ile Güvenli Giriş (OAuth2)")
-        .inner_size(520.0, 720.0)
+        .title(&title)
+        .inner_size(520.0, 740.0)
         .center()
         .incognito(true)
-        .on_navigation(move |url| {
-            let s = url.as_str();
-            if s.starts_with("https://login.live.com/oauth20_desktop.srf") {
-                if let Some(q) = url.query() {
-                    let params = parse_query_params(q);
-                    if let Some(code) = params.get("code").cloned().filter(|c| !c.is_empty()) {
-                        if let Some(tx) = code_tx_nav.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(code);
-                        }
-                        return false;
-                    }
-                }
-            }
-            matches!(url.scheme(), "https" | "http")
-        })
+        .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
         .build()
         .map_err(|e| format!("Xbox giriş penceresi açılamadı: {e}"))?;
 
@@ -317,17 +319,17 @@ pub async fn run_xbox_oauth_popup(app: AppHandle) -> Result<String, String> {
         }
     });
 
-    let code = tokio::select! {
-        res = code_rx => res.map_err(|_| "Xbox yetkilendirme kodu alınamadı.".to_string())?,
+    let tokens = tokio::select! {
+        res = poll_xbox_device_code(&client, &dc) => res?,
         _ = close_rx => return Err("Xbox giriş penceresi kullanıcı tarafından kapatıldı.".into()),
-        _ = tokio::time::sleep(Duration::from_secs(240)) => {
+        _ = tokio::time::sleep(Duration::from_secs(300)) => {
             close_existing_popup(&app, "auth-xbox");
             return Err("Xbox giriş süresi doldu.".into());
         }
     };
 
     close_existing_popup(&app, "auth-xbox");
-    Ok(code)
+    Ok(tokens)
 }
 
 /// Opens an isolated, incognito native WebView popup for official EA Account login.
@@ -361,6 +363,9 @@ pub async fn run_ea_oauth_popup(app: AppHandle) -> Result<String, String> {
         .incognito(true)
         .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
         .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
             let url_str = payload.url().as_str();
             if url_str.starts_with("https://accounts.ea.com/connect/auth")
                 && url_str.contains("ORIGIN_JS_SDK")
@@ -373,10 +378,13 @@ pub async fn run_ea_oauth_popup(app: AppHandle) -> Result<String, String> {
                             var data = JSON.parse(txt);
                             if (data && data.access_token) {{
                                 window.location.replace('http://127.0.0.1:{port}/ea?nonce={nonce_for_load}&token=' + encodeURIComponent(data.access_token));
+                            }} else if (data && data.error) {{
+                                window.location.replace({login_url:?});
                             }}
                         }} catch (e) {{}}
                     }})();
-                    "#
+                    "#,
+                    login_url = EA_LOGIN_URL
                 );
                 let _ = window.eval(&js);
             } else if (url_str.starts_with("https://www.ea.com/")
@@ -453,28 +461,39 @@ pub async fn run_battlenet_oauth_popup(app: AppHandle) -> Result<BattleNetWebSyn
         .incognito(true)
         .on_navigation(|url| matches!(url.scheme(), "https" | "http"))
         .on_page_load(move |window, payload| {
-            let url_str = payload.url().as_str();
-            if url_str.starts_with("https://account.battle.net/games")
-                || url_str.starts_with("https://account.battle.net/overview")
-            {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            let url = payload.url();
+            let is_bnet_host = url
+                .host_str()
+                .map(|h| h == "account.battle.net" || h.ends_with(".account.battle.net"))
+                .unwrap_or(false);
+            let path = url.path();
+            if is_bnet_host && (path.starts_with("/games") || path.starts_with("/overview")) {
+                let origin = format!(
+                    "{}://{}",
+                    url.scheme(),
+                    url.host_str().unwrap_or("account.battle.net")
+                );
                 let js = format!(
                     r#"
                     (async function() {{
                         if (window.__glBnetSyncing) return;
                         window.__glBnetSyncing = true;
                         try {{
-                            var accRes = await fetch('https://account.battle.net/api/', {{ credentials: 'include' }});
+                            var accRes = await fetch('{origin}/api/', {{ credentials: 'include' }});
                             if (!accRes.ok) {{ window.__glBnetSyncing = false; return; }}
                             var account = await accRes.json();
                             if (!account || !account.authenticated) {{ window.__glBnetSyncing = false; return; }}
                             var gamesAndSubs = null;
                             var classicGames = null;
                             try {{
-                                var gRes = await fetch('https://account.battle.net/api/games-and-subs', {{ credentials: 'include' }});
+                                var gRes = await fetch('{origin}/api/games-and-subs', {{ credentials: 'include' }});
                                 if (gRes.ok) gamesAndSubs = await gRes.json();
                             }} catch (e) {{}}
                             try {{
-                                var cRes = await fetch('https://account.battle.net/api/classic-games', {{ credentials: 'include' }});
+                                var cRes = await fetch('{origin}/api/classic-games', {{ credentials: 'include' }});
                                 if (cRes.ok) classicGames = await cRes.json();
                             }} catch (e) {{}}
                             var bodyStr = JSON.stringify({{ account: account, gamesAndSubs: gamesAndSubs, classicGames: classicGames }});
@@ -535,9 +554,10 @@ pub async fn run_battlenet_oauth_popup(app: AppHandle) -> Result<BattleNetWebSyn
     }
 
     let raw_json = if let Some(encoded) = body_text.strip_prefix("payload=") {
-        urlencoding::decode(encoded)
+        let plus_fixed = encoded.replace('+', "%20");
+        urlencoding::decode(&plus_fixed)
             .map(|c| c.into_owned())
-            .unwrap_or_else(|_| encoded.to_string())
+            .unwrap_or(plus_fixed)
     } else {
         body_text
     };

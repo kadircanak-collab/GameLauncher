@@ -52,10 +52,7 @@ pub fn run_incremental_manifest_sync(db: &Database) -> Result<QuickSyncResult, S
             continue;
         }
 
-        let is_cross_merge = matches!(
-            discovered.input.source.as_str(),
-            "ubisoft" | "ea" | "battlenet" | "xbox"
-        );
+        let is_cross_merge = discovered.input.source == "ubisoft";
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, was_inserted) = db.upsert_game(&discovered.input)?;
         active_installed_ids.insert(game_id.clone());
@@ -142,10 +139,7 @@ pub fn run_full_local_scan(
             continue;
         }
 
-        let is_cross_merge = matches!(
-            discovered.input.source.as_str(),
-            "ubisoft" | "ea" | "battlenet" | "xbox"
-        );
+        let is_cross_merge = discovered.input.source == "ubisoft";
         let norm_title = normalize_title(&discovered.input.title);
         let (game_id, _) = db.upsert_game(&discovered.input)?;
         active_installed_ids.insert(game_id.clone());

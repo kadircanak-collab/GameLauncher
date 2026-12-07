@@ -150,9 +150,10 @@ pub async fn connect_and_sync_epic(
     set_secret(KEY_EPIC_ACCESS_TOKEN, &token_resp.access_token)?;
     set_secret(KEY_EPIC_REFRESH_TOKEN, &token_resp.refresh_token)?;
 
-    // 1. Collect all paginated library records
+    // 1. Collect all paginated library records (deduplicated by lowercase app_name)
     let mut cursor: Option<String> = None;
     let mut raw_records: Vec<EpicLibraryRecord> = Vec::new();
+    let mut seen_apps: HashSet<String> = HashSet::new();
 
     for _ in 0..30 {
         let mut url =
@@ -188,7 +189,10 @@ pub async fn connect_and_sync_epic(
                     continue;
                 }
             }
-            if rec.app_name.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+            let Some(app_name) = rec.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !seen_apps.insert(app_name.to_lowercase()) {
                 continue;
             }
             raw_records.push(rec);
@@ -233,11 +237,19 @@ pub async fn connect_and_sync_epic(
 
         let catalog = catalog_map.get(&(ns.clone(), cid.clone()));
 
-        // Filter out DLCs, add-ons, soundtracks, artbooks, engines, and plugins
-        if let Some(item) = catalog {
-            if !is_epic_base_game(item) {
+        // Filter out DLCs, add-ons, soundtracks, artbooks, engines, plugins, demos, and unconfirmed items
+        match catalog {
+            Some(item) => {
+                if !is_epic_base_game(item) {
+                    continue;
+                }
+            }
+            None if !catalog_map.is_empty() => {
+                // Catalog bulk lookup succeeded for the account, but this record has no valid
+                // catalog entry (usually internal entitlement/bundle/beta artifact) -> skip it.
                 continue;
             }
+            None => {}
         }
 
         let title = match catalog.and_then(|c| c.title.as_deref()).map(str::trim) {
@@ -579,7 +591,13 @@ fn is_epic_base_game(item: &EpicCatalogItem) -> bool {
                 || *p == "addons/durable"
                 || *p == "dlc"
                 || *p == "testing"
+                || *p == "digitalextras"
+                || *p == "software"
+                || *p == "tools"
+                || *p == "games/demo"
+                || *p == "games/beta"
                 || p.starts_with("engines/")
+                || p.starts_with("digitalextras/")
         }) {
             return false;
         }
@@ -643,7 +661,15 @@ fn is_non_game_title(title: &str) -> bool {
         || lower.contains("modkit")
         || lower.contains("dedicated server")
         || lower.contains("digital extras")
+        || lower.contains("bonus content")
         || lower.contains("experimental")
+        || lower.contains("(beta)")
+        || lower.contains("open beta")
+        || lower.contains("closed beta")
+        || lower.contains("playtest")
+        || lower.ends_with(" demo")
+        || lower.ends_with(" trial")
+        || lower.ends_with(" pts")
         || lower.ends_with(" sdk")
         || lower.ends_with(" ost")
         || lower.contains("public test")

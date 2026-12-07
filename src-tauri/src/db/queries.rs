@@ -104,7 +104,7 @@ impl Database {
             if let Some(ref ext_id) = input.external_id {
                 found = conn
                     .query_row(
-                        "SELECT id FROM games WHERE source = ?1 AND external_id = ?2",
+                        "SELECT id FROM games WHERE source = ?1 AND lower(external_id) = lower(?2)",
                         params![input.source, ext_id],
                         |r| r.get(0),
                     )
@@ -113,14 +113,17 @@ impl Database {
             }
             if found.is_none() {
                 if let Some(ref path) = input.install_path {
-                    found = conn
-                        .query_row(
-                            "SELECT id FROM games WHERE lower(install_path) = lower(?1)",
-                            params![path],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| e.to_string())?;
+                    let clean_p = path.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+                    if !clean_p.is_empty() {
+                        found = conn
+                            .query_row(
+                                "SELECT id FROM games WHERE lower(rtrim(replace(install_path, '/', '\\'), '\\')) = ?1",
+                                params![clean_p],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
             if found.is_none() && !norm.is_empty() {
@@ -134,7 +137,7 @@ impl Database {
                     .map_err(|e| e.to_string())?;
             }
             // If an uninstalled Epic/Steam cloud entry matches an already-installed Ubisoft Connect game,
-            // reuse the installed Ubisoft entry instead of creating an uninstalled duplicate card!
+            // reuse the installed Ubisoft entry instead of creating an uninstalled duplicate card.
             if found.is_none()
                 && !input.is_installed
                 && matches!(input.source.as_str(), "epic" | "steam")
@@ -167,19 +170,44 @@ impl Database {
                 false
             };
 
-            // Merge carefully without erasing existing installed status or higher playtime,
-            // and never overwrite an installed Uplay/Steam launch_uri with an uninstalled cloud sync!
+            // Merge carefully:
+            // - Never let a DIFFERENT source overwrite an existing game's title, external_id, exe, or launch_uri.
+            // - Never let an uninstalled cloud sync overwrite a clean installed game's title or external_id
+            //   (except repairing Steam `appid_*` placeholders or legacy broken `'ms-xbox://'` URIs).
             conn.execute(
                 r#"
                 UPDATE games SET
-                    title = CASE WHEN length(?2) > 0 THEN ?2 ELSE title END,
-                    normalized_title = CASE WHEN length(?3) > 0 THEN ?3 ELSE normalized_title END,
-                    external_id = CASE WHEN source = ?12 THEN COALESCE(?4, external_id) ELSE external_id END,
-                    install_path = COALESCE(?5, install_path),
-                    executable_path = COALESCE(?6, executable_path),
-                    launch_uri = CASE WHEN ?8 = 1 OR launch_uri IS NULL THEN COALESCE(?7, launch_uri) ELSE launch_uri END,
+                    title = CASE
+                        WHEN source = ?12 AND ?8 = 1 AND length(?2) > 0 THEN ?2
+                        WHEN source = ?12 AND is_installed = 0 AND length(?2) > 0 THEN ?2
+                        WHEN source = ?12 AND length(?2) > 0 AND (title LIKE 'appid_%' OR lower(title) = lower(COALESCE(external_id, ''))) THEN ?2
+                        ELSE title
+                    END,
+                    normalized_title = CASE
+                        WHEN source = ?12 AND (?8 = 1 OR is_installed = 0) AND length(?3) > 0 THEN ?3
+                        ELSE normalized_title
+                    END,
+                    external_id = CASE
+                        WHEN source = ?12 AND (?8 = 1 OR external_id IS NULL OR external_id = '') THEN COALESCE(?4, external_id)
+                        ELSE external_id
+                    END,
+                    install_path = CASE
+                        WHEN source = ?12 THEN COALESCE(?5, install_path)
+                        ELSE install_path
+                    END,
+                    executable_path = CASE
+                        WHEN source = ?12 THEN COALESCE(?6, executable_path)
+                        ELSE executable_path
+                    END,
+                    launch_uri = CASE
+                        WHEN source = ?12 AND (?8 = 1 OR launch_uri IS NULL OR launch_uri = 'ms-xbox://') THEN COALESCE(?7, launch_uri)
+                        ELSE launch_uri
+                    END,
                     is_installed = CASE WHEN ?8 = 1 THEN 1 ELSE is_installed END,
-                    disk_size_bytes = COALESCE(?9, disk_size_bytes),
+                    disk_size_bytes = CASE
+                        WHEN source = ?12 THEN COALESCE(?9, disk_size_bytes)
+                        ELSE disk_size_bytes
+                    END,
                     playtime_seconds = MAX(playtime_seconds, ?10),
                     last_played_at = COALESCE(?11, last_played_at)
                 WHERE id = ?1
@@ -660,6 +688,35 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Monotonically updates playtime (`MAX(playtime_seconds, new_secs)`) so cloud syncs
+    /// returning 0 or stale stats never overwrite higher locally tracked playtime.
+    pub fn apply_platform_playtime_max(
+        &self,
+        source: &str,
+        external_id: &str,
+        playtime_seconds: i64,
+        last_played_at: Option<&str>,
+    ) -> Result<bool, String> {
+        let clean_secs = playtime_seconds.max(0);
+        if clean_secs == 0 && last_played_at.is_none() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let effective_last_played = if clean_secs > 0 { last_played_at } else { None };
+        let changed = conn
+            .execute(
+                r#"
+                UPDATE games SET
+                    playtime_seconds = MAX(playtime_seconds, ?3),
+                    last_played_at = COALESCE(?4, last_played_at)
+                WHERE source = ?1 AND lower(external_id) = lower(?2)
+                "#,
+                params![source, external_id, clean_secs, effective_last_played],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
     /// Cleans up bogus/accidental "played" timestamps on games with < 60 seconds of recorded time
     /// (for example from earlier builds where clicking YÜKLE / AÇ started a brief local session).
     pub fn sanitize_false_playtime_records(&self) -> Result<usize, String> {
@@ -798,7 +855,7 @@ impl Database {
             .query_row(
                 r#"
                 SELECT COUNT(1) FROM dismissed_games
-                WHERE (external_id IS NOT NULL AND source = ?1 AND external_id = ?2)
+                WHERE (external_id IS NOT NULL AND source = ?1 AND lower(external_id) = lower(?2))
                    OR (install_path IS NOT NULL AND ?3 IS NOT NULL AND install_path = ?3)
                    OR (source = ?1 AND normalized_title = ?4)
                 "#,
@@ -1090,12 +1147,94 @@ impl Database {
         Ok(())
     }
 
-    /// Self-heals the local database on startup/scan by removing previously misdetected non-game
-    /// installed entries (Epic Online Services, Bonus Content / no-exe Epic folders, Xbox DLCs)
-    /// and pruning stale/blacklisted/container `scan_candidates` (like `E:\EpicGames -> GoWR.exe`).
+    /// Checks whether an installed game with the same `normalized_title` already exists on
+    /// a different store (prevents uninstalled Xbox/cloud ghost duplicates of Steam/Epic games).
+    pub fn has_installed_title_on_other_source(
+        &self,
+        source: &str,
+        normalized_title: &str,
+    ) -> Result<bool, String> {
+        if normalized_title.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM games WHERE is_installed = 1 AND source != ?1 AND normalized_title = ?2",
+                params![source, normalized_title],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count > 0)
+    }
+
+    /// Recomputes `normalized_title` for all existing games (after normalization rule upgrades)
+    /// and purges previously polluted uninstalled Xbox Game Bar Win32 rows (`ms-xbox://` / numeric ID)
+    /// and unowned Ubisoft catalog leaks when local ownership file is present.
     pub fn cleanup_invalid_library_and_candidates(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "DB kilidi alınamadı".to_string())?;
         let mut removed = 0usize;
+
+        // 0. Re-normalize existing rows cleanly when `normalize_title` improves
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, title, normalized_title FROM games")
+                .map_err(|e| e.to_string())?;
+            let all_titles: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            drop(stmt);
+            for (id, title, old_norm) in all_titles {
+                let new_norm = normalize_title(&title);
+                if new_norm != old_norm && !new_norm.is_empty() {
+                    let _ = conn.execute(
+                        "UPDATE games SET normalized_title = ?2 WHERE id = ?1",
+                        params![id, new_norm],
+                    );
+                }
+            }
+        }
+
+        // 0b. Purge legacy polluted uninstalled Xbox Game Bar Win32 rows (`launch_uri = 'ms-xbox://'`
+        //     or numeric-only `external_id` with no PFN) and non-game Xbox system/launcher apps
+        if let Ok(n) = conn.execute(
+            "DELETE FROM games WHERE source = 'xbox' AND is_installed = 0 AND (launch_uri = 'ms-xbox://' OR (external_id IS NOT NULL AND external_id NOT LIKE '%.%') OR lower(external_id) IN ('microsoft.microsoftsolitairecollection', 'microsoft.4297127d64ec6'))",
+            [],
+        ) {
+            removed += n;
+        }
+        let _ = conn.execute(
+            "UPDATE games SET launch_uri = NULL WHERE source = 'xbox' AND launch_uri = 'ms-windows-store://pdp/?ProductId=000000000000'",
+            [],
+        );
+
+        // 0c. Purge previously leaked unowned Ubisoft catalog rows using local `cache\ownership\*`
+        if let Some(owned_ids) = crate::integrations::ubisoft_api::load_local_owned_ubisoft_ids() {
+            let mut stmt = conn
+                .prepare("SELECT id, title, external_id FROM games WHERE source = 'ubisoft' AND is_installed = 0")
+                .map_err(|e| e.to_string())?;
+            let ubi_rows: Vec<(String, String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            drop(stmt);
+
+            for (id, title, ext_id) in ubi_rows {
+                let parsed_id = ext_id.as_deref().and_then(|s| s.parse::<u32>().ok());
+                let is_owned = parsed_id.map(|uid| owned_ids.contains(&uid)).unwrap_or(false);
+                if !is_owned || crate::integrations::ubisoft_api::is_ubisoft_non_game_title(&title) {
+                    if conn
+                        .execute("DELETE FROM games WHERE id = ?1", params![id])
+                        .is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
 
         // 1. Prune invalid installed Epic entries (EOS, BonusContent, incomplete no-exe folders)
         let mut stmt = conn

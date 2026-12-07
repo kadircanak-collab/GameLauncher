@@ -132,7 +132,17 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
         let identity = mgc_xml
             .as_deref()
             .and_then(parse_mgc_identity)
+            .or_else(|| appx_xml.as_deref().and_then(parse_mgc_identity))
             .unwrap_or_else(|| effective_folder_name.to_lowercase());
+
+        if crate::integrations::xbox_api::is_xbox_system_identity(&identity) {
+            continue;
+        }
+
+        let store_id = mgc_xml.as_deref().and_then(parse_mgc_store_id);
+        let launch_uri = store_id
+            .as_deref()
+            .map(|sid| format!("ms-windows-store://pdp/?ProductId={}", urlencoding::encode(sid)));
 
         // Prefer gamelaunchhelper.exe (official Xbox/Store license-aware stub) ONLY AFTER confirming
         // the package is a real playable base game with an executable entry above.
@@ -166,7 +176,7 @@ pub fn scan_xbox_games_with_cache(known_sizes: &HashMap<String, i64>) -> Vec<Dis
                 external_id: Some(identity),
                 install_path: Some(effective_root.to_string_lossy().to_string()),
                 executable_path: exe_path,
-                launch_uri: None,
+                launch_uri,
                 is_installed: true,
                 disk_size_bytes: if disk_size > 0 { Some(disk_size) } else { None },
                 playtime_seconds: 0,
@@ -238,6 +248,16 @@ fn parse_mgc_display_name(xml: &str) -> Option<String> {
 fn parse_mgc_identity(xml: &str) -> Option<String> {
     let re = Regex::new(r#"<Identity[^>]*\bName\s*=\s*"([^"]+)""#).ok()?;
     Some(re.captures(xml)?.get(1)?.as_str().trim().to_string())
+}
+
+fn parse_mgc_store_id(xml: &str) -> Option<String> {
+    let re = Regex::new(r"(?s)<StoreId>\s*([A-Za-z0-9]{12})\s*</StoreId>").ok()?;
+    let val = re.captures(xml)?.get(1)?.as_str().trim();
+    // Ignore dummy placeholder StoreIds such as `000000000000`
+    if val.chars().all(|c| c == '0') {
+        return None;
+    }
+    Some(val.to_string())
 }
 
 fn parse_mgc_executable(xml: &str, content_dir: &Path) -> Option<PathBuf> {

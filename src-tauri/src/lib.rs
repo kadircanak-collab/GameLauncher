@@ -253,6 +253,16 @@ fn open_game_store_page(
             game.launch_uri
                 .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
         }
+    } else if game.source == "xbox" {
+        match game.launch_uri.as_deref().map(str::trim) {
+            Some(u) if u.starts_with("ms-windows-store://") || u.starts_with("https://") => {
+                u.to_string()
+            }
+            _ => format!(
+                "ms-windows-store://search/?query={}",
+                urlencoding::encode(&game.title)
+            ),
+        }
     } else {
         game.launch_uri
             .ok_or_else(|| "Bu oyun için mağaza bağlantısı bulunamadı.".to_string())?
@@ -566,8 +576,8 @@ async fn login_xbox_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SyncSummary, String> {
-    let code = integrations::oauth_window::run_xbox_oauth_popup(app).await?;
-    integrations::xbox_api::connect_and_sync_xbox(&state.db, Some(code)).await
+    let tokens = integrations::oauth_window::run_xbox_oauth_popup(app).await?;
+    integrations::xbox_api::connect_and_sync_xbox_with_tokens(&state.db, tokens).await
 }
 
 #[tauri::command]

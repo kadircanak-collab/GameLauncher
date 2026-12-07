@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Deserialize)]
 struct PlayerSummariesEnvelope {
@@ -117,6 +118,7 @@ async fn sync_steam_public_xml(db: &Database, sid: String) -> Result<SyncSummary
     let mut fetched = 0usize;
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut kept_ids = HashSet::new();
 
     for cap in game_re.captures_iter(&xml) {
         let block = &cap[1];
@@ -153,7 +155,10 @@ async fn sync_steam_public_xml(db: &Database, sid: String) -> Result<SyncSummary
 
         fetched += 1;
         let (game_id, inserted) = db.upsert_game(&input)?;
-        let _ = db.apply_platform_playtime("steam", &appid, playtime_seconds, None);
+        kept_ids.insert(game_id.clone());
+        if playtime_seconds > 0 {
+            let _ = db.apply_platform_playtime_max("steam", &appid, playtime_seconds, None);
+        }
 
         if inserted {
             added += 1;
@@ -176,6 +181,10 @@ async fn sync_steam_public_xml(db: &Database, sid: String) -> Result<SyncSummary
                 ..Default::default()
             },
         );
+    }
+
+    if fetched > 0 {
+        let _ = db.purge_uninstalled_source_except("steam", &kept_ids);
     }
 
     let now = Utc::now().to_rfc3339();
@@ -226,12 +235,22 @@ fn is_steam_non_game(title: &str) -> bool {
     let lower = title.to_lowercase();
     lower.contains("dedicated server")
         || lower.contains("soundtrack")
+        || lower.contains("artbook")
         || lower.contains("steamworks")
         || lower.starts_with("proton ")
         || lower.starts_with("steam linux runtime")
         || lower.ends_with(" sdk")
         || lower.ends_with(" ost")
+        || lower.ends_with(" demo")
+        || lower.ends_with(" playtest")
+        || lower.ends_with(" beta")
+        || lower.ends_with(" pts")
         || lower.contains("public test server")
+        || lower.contains("public test")
+        || lower.contains("benchmark")
+        || lower.contains("mod tools")
+        || lower.contains("creation kit")
+        || lower.contains("level editor")
 }
 
 /// Optional Steam Web API sync (for users who choose to supply a Steam Web API key).
@@ -327,9 +346,10 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
         return Err("Steam kütüphanesi boş döndü. Steam Gizlilik Ayarlarında 'Oyun Detayları'nın herkese açık olduğundan emin olun.".into());
     }
 
+    let mut fetched = 0usize;
     let mut added = 0usize;
     let mut updated = 0usize;
-    let fetched = games.len();
+    let mut kept_ids = HashSet::new();
 
     for g in games {
         let Some(raw_title) = g.name.filter(|n| !n.trim().is_empty()) else {
@@ -366,13 +386,17 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
             continue;
         }
 
+        fetched += 1;
         let (game_id, inserted) = db.upsert_game(&input)?;
-        let _ = db.apply_platform_playtime(
-            "steam",
-            &appid,
-            playtime_seconds,
-            last_played_at.as_deref(),
-        );
+        kept_ids.insert(game_id.clone());
+        if playtime_seconds > 0 {
+            let _ = db.apply_platform_playtime_max(
+                "steam",
+                &appid,
+                playtime_seconds,
+                last_played_at.as_deref(),
+            );
+        }
 
         if inserted {
             added += 1;
@@ -395,6 +419,10 @@ async fn sync_steam_web_api(db: &Database, key: &str, sid: &str) -> Result<SyncS
                 ..Default::default()
             },
         );
+    }
+
+    if fetched > 0 {
+        let _ = db.purge_uninstalled_source_except("steam", &kept_ids);
     }
 
     let now = Utc::now().to_rfc3339();
