@@ -227,8 +227,9 @@ pub async fn search_artwork_options(
     }
     let effective_year = year_hint.or_else(|| extract_year_from_text(clean_query));
 
-    let (steam_opts, gog_opts, ms_opts, wiki_opts, sgdb_opts) = tokio::join!(
+    let (steam_opts, epic_opts, gog_opts, ms_opts, wiki_opts, sgdb_opts) = tokio::join!(
         search_steam_artwork_options(client, clean_query),
+        search_epic_public_artwork_options(client, clean_query),
         search_gog_artwork_options(client, clean_query),
         search_msstore_artwork_options(client, clean_query),
         search_wikipedia_artwork_options(client, clean_query),
@@ -240,6 +241,7 @@ pub async fn search_artwork_options(
 
     let all = steam_opts
         .into_iter()
+        .chain(epic_opts.into_iter())
         .chain(gog_opts.into_iter())
         .chain(ms_opts.into_iter())
         .chain(sgdb_opts.into_iter())
@@ -288,15 +290,189 @@ pub async fn search_artwork_options(
     combined.into_iter().take(16).map(|(_, o)| o).collect()
 }
 
-/// Finds the single best zero-API-key artwork match for automatic enrichment of non-Steam titles
-/// (e.g., Escape from Tarkov, Valorant, League of Legends, Battle.net, EA, Ubisoft, custom games).
-pub async fn find_best_zero_api_artwork(
+/// Finds the top matching zero-API-key artwork options for automatic curated selection
+/// (so we can independently pick the finest verified Cover, Hero, and Logo across sources!).
+pub async fn find_top_zero_api_artwork(
     client: &Client,
     title: &str,
     year_hint: Option<i32>,
-) -> Option<ArtworkOption> {
+) -> Vec<ArtworkOption> {
     let options = search_artwork_options(client, title, year_hint).await;
-    options.into_iter().next()
+    options.into_iter().take(6).collect()
+}
+
+/// Fast, zero-dependency pure-Rust image header dimension parser for PNG, JPEG, and WebP.
+/// Lets the automatic selector verify true resolution & ideal aspect ratio (2:3 cover vs 16:9 hero)
+/// before accepting any artwork URL!
+pub fn inspect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // 1. PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24)
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+
+    // 2. WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" && bytes.len() >= 30 {
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        } else if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        } else if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+    }
+
+    // 3. JPEG: SOI (FF D8) -> scan for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+    if bytes.len() >= 12 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+
+    None
+}
+
+/// Evaluates how well an image fits a 2:3 vertical game poster slot.
+/// Returns `None` if the image is broken/tiny; returns `(score, is_aaa_grade)`.
+pub fn evaluate_cover_quality(bytes: &[u8]) -> Option<(i32, bool)> {
+    let (w, h) = inspect_image_dimensions(bytes)?;
+    if w < 180 || h < 200 {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    let mut score = 0i32;
+
+    // Ideal vertical 2:3 game poster (e.g., 600x900, 1200x1600, 400x600)
+    let is_ideal_portrait = (0.55..=0.82).contains(&ratio);
+    if is_ideal_portrait {
+        score += 450;
+    } else if (0.45..=1.05).contains(&ratio) {
+        score += 220;
+    } else {
+        // Horizontal image as cover fallback -> heavy penalty so vertical posters always win!
+        score -= 220;
+    }
+
+    // Crisp resolution bonus
+    if w >= 600 && h >= 850 {
+        score += 220;
+    } else if w >= 400 && h >= 550 {
+        score += 130;
+    } else if w >= 280 {
+        score += 60;
+    }
+
+    let is_aaa = is_ideal_portrait && w >= 550 && h >= 800;
+    Some((score, is_aaa))
+}
+
+/// Evaluates how well an image fits a widescreen cinematic Hero / Splash Art banner.
+/// Returns `None` if too small or broken; returns `(score, is_aaa_grade)`.
+pub fn evaluate_hero_quality(bytes: &[u8]) -> Option<(i32, bool)> {
+    let (w, h) = inspect_image_dimensions(bytes)?;
+    if w < 460 || h < 200 {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    let mut score = 0i32;
+
+    // Ideal widescreen (16:9 = 1.78, Steam library_hero = 3.10)
+    let is_ideal_wide = (1.45..=3.6).contains(&ratio);
+    if is_ideal_wide {
+        score += 450;
+    } else if (1.15..=4.2).contains(&ratio) {
+        score += 180;
+    } else {
+        // Reject portrait images for hero banner if anything wide exists
+        score -= 350;
+    }
+
+    if w >= 1600 {
+        score += 260;
+    } else if w >= 1000 {
+        score += 180;
+    } else if w >= 720 {
+        score += 90;
+    }
+
+    let is_aaa = is_ideal_wide && w >= 1200 && h >= 400;
+    Some((score, is_aaa))
+}
+
+/// Evaluates whether an image is a crisp transparent PNG logo.
+pub fn evaluate_logo_quality(bytes: &[u8]) -> Option<(i32, bool)> {
+    // Strictly require PNG for transparent game logos
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let (w, h) = inspect_image_dimensions(bytes)?;
+    if w < 120 || h < 40 {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    let mut score = 200i32;
+    if ratio >= 0.9 {
+        score += 150;
+    }
+    if w >= 400 {
+        score += 150;
+    } else if w >= 220 {
+        score += 80;
+    }
+    let is_aaa = w >= 260 && ratio >= 0.9;
+    Some((score, is_aaa))
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +566,107 @@ pub async fn fetch_steam_release_year(client: &Client, appid: u64) -> Option<i32
         .get("date")?
         .as_str()?;
     extract_year_from_text(date_str)
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Epic Games Store Public GraphQL Catalog (Zero API Key — Ultra High-Res Key Art!)
+// ---------------------------------------------------------------------------
+
+async fn search_epic_public_artwork_options(client: &Client, query: &str) -> Vec<ArtworkOption> {
+    let gql = r#"
+        query searchStoreQuery($keywords: String!, $count: Int) {
+            Catalog {
+                searchStore(keywords: $keywords, count: $count, category: "games/edition/base|bundles/games") {
+                    elements {
+                        id
+                        title
+                        effectiveDate
+                        keyImages {
+                            type
+                            url
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    let body = serde_json::json!({
+        "query": gql,
+        "variables": { "keywords": query, "count": 5 }
+    });
+    let resp = match client
+        .post("https://graphql.epicgames.com/graphql")
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+
+    let Some(elements) = val
+        .get("data")
+        .and_then(|d| d.get("Catalog"))
+        .and_then(|c| c.get("searchStore"))
+        .and_then(|s| s.get("elements"))
+        .and_then(|e| e.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for el in elements {
+        let Some(title) = el.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let id = el.get("id").and_then(|v| v.as_str()).unwrap_or(title);
+        let year = el
+            .get("effectiveDate")
+            .and_then(|v| v.as_str())
+            .and_then(extract_year_from_text)
+            .or_else(|| extract_year_from_text(title));
+        let images = el.get("keyImages").and_then(|v| v.as_array());
+        let pick = |types: &[&str]| -> Option<String> {
+            let arr = images?;
+            for t in types {
+                if let Some(u) = arr.iter().find_map(|img| {
+                    if img.get("type").and_then(|v| v.as_str()) == Some(*t) {
+                        img.get("url")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.starts_with("http"))
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                }) {
+                    return Some(u);
+                }
+            }
+            None
+        };
+
+        let cover_url = pick(&["OfferImageTall", "DieselGameBoxTall", "Thumbnail"]);
+        let hero_url = pick(&["OfferImageWide", "DieselGameBoxWide", "DieselGameBox"]);
+        let logo_url = pick(&["DieselGameBoxLogo", "ProductLogo"]);
+        if cover_url.is_none() && hero_url.is_none() {
+            continue;
+        }
+        out.push(ArtworkOption {
+            id: format!("epicpub:{id}"),
+            title: title.to_string(),
+            source: "Epic Store".into(),
+            release_year: year,
+            cover_url,
+            hero_url,
+            logo_url,
+            steam_appid: None,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -754,5 +1031,34 @@ mod tests {
 
         assert_eq!(read_pe_or_file_year(&tmp), Some(2023));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_inspect_image_dimensions_and_quality_scoring() {
+        // Minimal PNG header: 600x900 vertical 2:3 poster -> AAA cover!
+        let mut png_cover = Vec::new();
+        png_cover.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_cover.extend_from_slice(&13u32.to_be_bytes());
+        png_cover.extend_from_slice(b"IHDR");
+        png_cover.extend_from_slice(&600u32.to_be_bytes());
+        png_cover.extend_from_slice(&900u32.to_be_bytes());
+        assert_eq!(inspect_image_dimensions(&png_cover), Some((600, 900)));
+        let (cover_score, is_aaa_cover) = evaluate_cover_quality(&png_cover).unwrap();
+        assert!(is_aaa_cover);
+        assert!(cover_score >= 600);
+
+        // Minimal PNG header: 1920x620 widescreen banner -> AAA hero, NOT ideal cover!
+        let mut png_hero = Vec::new();
+        png_hero.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_hero.extend_from_slice(&13u32.to_be_bytes());
+        png_hero.extend_from_slice(b"IHDR");
+        png_hero.extend_from_slice(&1920u32.to_be_bytes());
+        png_hero.extend_from_slice(&620u32.to_be_bytes());
+        let (hero_score, is_aaa_hero) = evaluate_hero_quality(&png_hero).unwrap();
+        assert!(is_aaa_hero);
+        assert!(hero_score >= 650);
+        let (wide_as_cover, wide_is_aaa) = evaluate_cover_quality(&png_hero).unwrap();
+        assert!(!wide_is_aaa);
+        assert!(cover_score > wide_as_cover + 400);
     }
 }

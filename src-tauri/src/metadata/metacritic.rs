@@ -66,6 +66,14 @@ struct IgdbImage {
     image_id: String,
 }
 
+#[derive(Debug, Default)]
+pub struct MetacriticFetchResult {
+    pub meta: GameMetadata,
+    pub official_steam_name: Option<String>,
+    pub resolved_steam_appid: Option<String>,
+    pub cinematic_fallback_hero: Option<String>,
+}
+
 /// Fetches official Metacritic score & URL directly from Metacritic's backend API,
 /// enriched with Steam Store details (description, genres, release date, developer,
 /// fallback cover/splash art, and authoritative Steam Store title) and optional IGDB metadata.
@@ -74,9 +82,10 @@ pub async fn fetch_metacritic_and_details(
     title: &str,
     steam_appid: Option<&str>,
     year_hint: Option<i32>,
-) -> Option<(GameMetadata, Option<String>)> {
+) -> Option<MetacriticFetchResult> {
     let mut meta = GameMetadata::default();
     let mut official_steam_name: Option<String> = None;
+    let mut cinematic_fallback_hero: Option<String> = None;
 
     // 1. Fetch Steam Store details AND direct Metacritic backend concurrently
     let resolved_appid: Option<String> = match steam_appid {
@@ -95,8 +104,9 @@ pub async fn fetch_metacritic_and_details(
         fetch_metacritic_direct(client, title)
     );
 
-    if let Some((sm, sname)) = steam_res {
+    if let Some((sm, sname, _aid, fallback_hero)) = steam_res {
         meta = sm;
+        cinematic_fallback_hero = fallback_hero;
         if steam_appid.is_some() {
             official_steam_name = sname;
         }
@@ -143,7 +153,12 @@ pub async fn fetch_metacritic_and_details(
         || !meta.genres.is_empty()
         || official_steam_name.is_some()
     {
-        Some((meta, official_steam_name))
+        Some(MetacriticFetchResult {
+            meta,
+            official_steam_name,
+            resolved_steam_appid: resolved_appid,
+            cinematic_fallback_hero,
+        })
     } else {
         None
     }
@@ -344,7 +359,7 @@ async fn resolve_steam_appid(
 async fn fetch_steam_appdetails(
     client: &Client,
     appid: &str,
-) -> Option<(GameMetadata, Option<String>)> {
+) -> Option<(GameMetadata, Option<String>, Option<String>, Option<String>)> {
     let url = format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english");
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -413,6 +428,23 @@ async fn fetch_steam_appdetails(
         parse_required_storage_bytes(rec).or_else(|| parse_required_storage_bytes(min))
     });
 
+    // Extract cinematic high-res fallback wallpaper (background_raw or first full screenshot)
+    // in case an older Steam game lacks `library_hero.jpg`.
+    let cinematic_fallback_hero = data
+        .get("background_raw")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http"))
+        .map(|s| s.to_string())
+        .or_else(|| {
+            data.get("screenshots")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|s| s.get("path_full"))
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http"))
+                .map(|s| s.to_string())
+        });
+
     Some((
         GameMetadata {
             metacritic_score,
@@ -434,6 +466,8 @@ async fn fetch_steam_appdetails(
             ..Default::default()
         },
         official_name,
+        Some(appid.to_string()),
+        cinematic_fallback_hero,
     ))
 }
 

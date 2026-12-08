@@ -187,6 +187,13 @@ export interface UpdateProgress {
   stage: "downloading" | "verifying" | "applying" | "launching" | string;
 }
 
+export type CloseAction = "tray" | "exit";
+
+export interface WindowBehaviorSettings {
+  closeAction: CloseAction;
+  minimizeToTray: boolean;
+}
+
 export type ActiveTab = "library" | "scanner" | "settings";
 export type InstallFilter = "all" | "installed" | "uninstalled" | "favorites";
 export type SourceFilter = "all" | GameSource;

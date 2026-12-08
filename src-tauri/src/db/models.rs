@@ -178,6 +178,24 @@ pub struct RunningGameStatus {
     pub elapsed_seconds: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBehaviorSettings {
+    /// "tray" = Kapatırken sistem tepsisine gizle, "exit" = Uygulamayı tamamen kapat
+    pub close_action: String,
+    /// true = Küçültüldüğünde görev çubuğu yerine sistem tepsisine gizle
+    pub minimize_to_tray: bool,
+}
+
+impl Default for WindowBehaviorSettings {
+    fn default() -> Self {
+        Self {
+            close_action: "exit".to_string(),
+            minimize_to_tray: false,
+        }
+    }
+}
+
 pub fn normalize_title(raw: &str) -> String {
     let mut folded = String::with_capacity(raw.len());
     for ch in raw.chars() {

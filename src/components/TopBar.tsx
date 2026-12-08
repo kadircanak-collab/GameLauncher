@@ -209,15 +209,15 @@ export function TopBar() {
 
         <button
           disabled={isEnriching}
-          onClick={() => enrichAllMissing()}
-          title="Eksik kapak, splash art, HowLongToBeat ve Metacritic verilerini çek"
+          onClick={() => enrichAllMissing(true)}
+          title="Tüm kilitli olmayan oyunların en yüksek kaliteli kapak, hero banner, logo, HLTB ve Metacritic verilerini otomatik güncelle"
           className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#172029] hover:bg-[#1e2a36] text-[#c5d5e6] border border-[#232f3d] flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] disabled:opacity-50 cursor-pointer whitespace-nowrap"
         >
           <Sparkles
             className={`w-3.5 h-3.5 text-[#3898db] ${isEnriching ? "animate-spin" : ""}`}
           />
           <span className="hidden lg:inline">
-            {isEnriching ? "Çekiliyor..." : "Zenginleştir"}
+            {isEnriching ? "Güncelleniyor..." : "En İyi Görselleri Çek"}
           </span>
         </button>
 

@@ -1,6 +1,6 @@
 use crate::db::models::{
     normalize_title, ConnectedAccount, GameMetadata, GameRecord, NewGameInput, PlaySession,
-    ScanCandidate, UpdateGameInput,
+    ScanCandidate, UpdateGameInput, WindowBehaviorSettings,
 };
 use crate::db::Database;
 use chrono::Utc;
@@ -405,11 +405,26 @@ impl Database {
                 steamgriddb_id = COALESCE(?2, steamgriddb_id),
                 igdb_id = COALESCE(?3, igdb_id),
                 cover_url = CASE WHEN artwork_locked = 1 THEN cover_url ELSE COALESCE(?4, cover_url) END,
-                cover_local_path = CASE WHEN artwork_locked = 1 THEN cover_local_path ELSE COALESCE(?5, cover_local_path) END,
+                cover_local_path = CASE
+                    WHEN artwork_locked = 1 THEN cover_local_path
+                    WHEN ?5 IS NOT NULL THEN ?5
+                    WHEN ?4 IS NOT NULL AND cover_url IS NOT NULL AND ?4 != cover_url THEN NULL
+                    ELSE cover_local_path
+                END,
                 hero_url = CASE WHEN artwork_locked = 1 THEN hero_url ELSE COALESCE(?6, hero_url) END,
-                hero_local_path = CASE WHEN artwork_locked = 1 THEN hero_local_path ELSE COALESCE(?7, hero_local_path) END,
+                hero_local_path = CASE
+                    WHEN artwork_locked = 1 THEN hero_local_path
+                    WHEN ?7 IS NOT NULL THEN ?7
+                    WHEN ?6 IS NOT NULL AND hero_url IS NOT NULL AND ?6 != hero_url THEN NULL
+                    ELSE hero_local_path
+                END,
                 logo_url = CASE WHEN artwork_locked = 1 THEN logo_url ELSE COALESCE(?8, logo_url) END,
-                logo_local_path = CASE WHEN artwork_locked = 1 THEN logo_local_path ELSE COALESCE(?9, logo_local_path) END,
+                logo_local_path = CASE
+                    WHEN artwork_locked = 1 THEN logo_local_path
+                    WHEN ?9 IS NOT NULL THEN ?9
+                    WHEN ?8 IS NOT NULL AND logo_url IS NOT NULL AND ?8 != logo_url THEN NULL
+                    ELSE logo_local_path
+                END,
                 metacritic_score = COALESCE(?10, metacritic_score),
                 metacritic_url = COALESCE(?11, metacritic_url),
                 hltb_main_hours = COALESCE(?12, hltb_main_hours),
@@ -1496,11 +1511,85 @@ impl Database {
         .optional()
         .map_err(|e| e.to_string())
     }
+
+    pub fn get_window_behavior_settings(&self) -> Result<WindowBehaviorSettings, String> {
+        let close_action = match self
+            .get_setting("window.close_action")?
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("tray") => "tray".to_string(),
+            _ => "exit".to_string(),
+        };
+        let minimize_to_tray = matches!(
+            self.get_setting("window.minimize_to_tray")?
+                .as_deref()
+                .map(str::trim),
+            Some("true" | "1")
+        );
+        Ok(WindowBehaviorSettings {
+            close_action,
+            minimize_to_tray,
+        })
+    }
+
+    pub fn save_window_behavior_settings(
+        &self,
+        settings: &WindowBehaviorSettings,
+    ) -> Result<WindowBehaviorSettings, String> {
+        let normalized = WindowBehaviorSettings {
+            close_action: if settings.close_action.trim() == "tray" {
+                "tray".to_string()
+            } else {
+                "exit".to_string()
+            },
+            minimize_to_tray: settings.minimize_to_tray,
+        };
+        self.set_setting("window.close_action", &normalized.close_action)?;
+        self.set_setting(
+            "window.minimize_to_tray",
+            if normalized.minimize_to_tray {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+        Ok(normalized)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_window_behavior_settings_roundtrip() {
+        let db = Database::init_in_memory().unwrap();
+        let initial = db.get_window_behavior_settings().unwrap();
+        assert_eq!(initial.close_action, "exit");
+        assert!(!initial.minimize_to_tray);
+
+        let saved = db
+            .save_window_behavior_settings(&WindowBehaviorSettings {
+                close_action: "tray".into(),
+                minimize_to_tray: true,
+            })
+            .unwrap();
+        assert_eq!(saved.close_action, "tray");
+        assert!(saved.minimize_to_tray);
+
+        let reloaded = db.get_window_behavior_settings().unwrap();
+        assert_eq!(reloaded, saved);
+
+        let sanitized = db
+            .save_window_behavior_settings(&WindowBehaviorSettings {
+                close_action: "invalid_value".into(),
+                minimize_to_tray: false,
+            })
+            .unwrap();
+        assert_eq!(sanitized.close_action, "exit");
+        assert!(!sanitized.minimize_to_tray);
+    }
 
     #[test]
     fn test_upsert_and_merge_game() {

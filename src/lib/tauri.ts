@@ -12,6 +12,7 @@ import type {
   SyncSummary,
   UpdateGameInput,
   UpdateInfo,
+  WindowBehaviorSettings,
 } from "../types/game";
 
 export const api = {
@@ -162,6 +163,12 @@ export const api = {
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
 
   getJustUpdatedVersion: () => invoke<string | null>("get_just_updated_version"),
+
+  getWindowBehaviorSettings: () =>
+    invoke<WindowBehaviorSettings>("get_window_behavior_settings"),
+
+  saveWindowBehaviorSettings: (settings: WindowBehaviorSettings) =>
+    invoke<WindowBehaviorSettings>("save_window_behavior_settings", { settings }),
 
   installAppUpdate: (params: {
     installerUrl: string;

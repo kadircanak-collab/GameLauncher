@@ -15,6 +15,7 @@ import type {
   UpdateGameInput,
   UpdateInfo,
   UpdateProgress,
+  WindowBehaviorSettings,
 } from "../types/game";
 
 function loadStoredBool(key: string, fallback: boolean): boolean {
@@ -41,6 +42,7 @@ interface LauncherStore {
   drives: string[];
   runningGame: RunningGameStatus | null;
   dismissedCount: number;
+  windowSettings: WindowBehaviorSettings;
 
   soundEnabled: boolean;
   typingSoundEnabled: boolean;
@@ -67,6 +69,7 @@ interface LauncherStore {
 
   toggleSound: () => void;
   toggleTypingSound: () => void;
+  updateWindowSettings: (patch: Partial<WindowBehaviorSettings>) => Promise<void>;
   setActiveTab: (tab: ActiveTab) => void;
   setUpdateModalOpen: (open: boolean) => void;
   selectGame: (id: string | null) => void;
@@ -111,6 +114,10 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   drives: [],
   runningGame: null,
   dismissedCount: 0,
+  windowSettings: {
+    closeAction: "exit",
+    minimizeToTray: false,
+  },
 
   soundEnabled: initialSound,
   typingSoundEnabled: initialTypingSound,
@@ -159,6 +166,20 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
     if (next) soundEngine.playKeyType("a");
   },
 
+  updateWindowSettings: async (patch) => {
+    const prev = get().windowSettings;
+    const next: WindowBehaviorSettings = { ...prev, ...patch };
+    set({ windowSettings: next });
+    try {
+      const saved = await api.saveWindowBehaviorSettings(next);
+      set({ windowSettings: saved });
+      get().showToast("success", "Pencere ve sistem tepsisi ayarı kaydedildi.");
+    } catch (err) {
+      set({ windowSettings: prev });
+      get().showToast("error", `Ayar kaydedilemedi: ${String(err)}`);
+    }
+  },
+
   setActiveTab: (activeTab) => set({ activeTab }),
   setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
   selectGame: (selectedGameId) => set({ selectedGameId, activeTab: "library" }),
@@ -199,6 +220,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         runningGame,
         dismissedCount,
         justUpdatedVer,
+        windowSettings,
       ] = await Promise.all([
         api.listGames(false),
         api.listScanCandidates("pending"),
@@ -208,6 +230,9 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         api.getRunningGame(),
         api.countDismissedGames().catch(() => 0),
         api.getJustUpdatedVersion().catch(() => null),
+        api
+          .getWindowBehaviorSettings()
+          .catch(() => ({ closeAction: "exit" as const, minimizeToTray: false })),
       ]);
       set({
         games,
@@ -217,6 +242,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
         drives,
         runningGame,
         dismissedCount,
+        windowSettings,
         isLoading: false,
       });
 
@@ -467,7 +493,7 @@ export const useLauncherStore = create<LauncherStore>((set, get) => ({
   enrichAllMissing: async (forceArtwork = false) => {
     set({ isEnriching: true });
     try {
-      const count = await api.enrichMissingMetadata(60, forceArtwork);
+      const count = await api.enrichMissingMetadata(forceArtwork ? 1000 : 400, forceArtwork);
       await get().refreshGames();
       set({ isEnriching: false });
       get().showToast(

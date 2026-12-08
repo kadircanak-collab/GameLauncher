@@ -54,22 +54,27 @@ pub async fn fetch_steamgriddb_assets(
     }
     .or(search_sgdb_by_title(client, &api_key, title, year_hint).await)?;
 
-    // 2. Fetch Cover (600x900), Hero (Splash Art), and Transparent Logo in parallel
-    let grid_url = format!(
-        "https://www.steamgriddb.com/api/v2/grids/game/{sgdb_id}?dimensions=600x900&types=static&nsfw=false&humor=false"
+    // 2. Fetch Cover (600x900, preferring official style first), Hero, and Transparent Logo in parallel
+    let grid_official_url = format!(
+        "https://www.steamgriddb.com/api/v2/grids/game/{sgdb_id}?dimensions=600x900&styles=official&types=static&nsfw=false&humor=false"
+    );
+    let grid_fallback_url = format!(
+        "https://www.steamgriddb.com/api/v2/grids/game/{sgdb_id}?dimensions=600x900&styles=alternate&types=static&nsfw=false&humor=false"
     );
     let hero_url = format!(
-        "https://www.steamgriddb.com/api/v2/heroes/game/{sgdb_id}?types=static&nsfw=false&humor=false"
+        "https://www.steamgriddb.com/api/v2/heroes/game/{sgdb_id}?styles=alternate,blurred&types=static&nsfw=false&humor=false"
     );
     let logo_url = format!(
-        "https://www.steamgriddb.com/api/v2/logos/game/{sgdb_id}?types=static&nsfw=false&humor=false"
+        "https://www.steamgriddb.com/api/v2/logos/game/{sgdb_id}?styles=official&types=static&nsfw=false&humor=false"
     );
 
-    let (cover, hero, logo) = tokio::join!(
-        fetch_first_asset(client, &api_key, &grid_url),
+    let (cover_off, cover_alt, hero, logo) = tokio::join!(
+        fetch_first_asset(client, &api_key, &grid_official_url),
+        fetch_first_asset(client, &api_key, &grid_fallback_url),
         fetch_first_asset(client, &api_key, &hero_url),
         fetch_first_asset(client, &api_key, &logo_url),
     );
+    let cover = cover_off.or(cover_alt);
 
     Some(SteamGridDbAssets {
         steamgriddb_id: Some(sgdb_id),

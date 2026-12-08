@@ -6,7 +6,7 @@ pub mod scanners;
 
 use crate::db::models::{
     ConnectedAccount, GameRecord, NewGameInput, PlaySession, QuickSyncResult, RunningGameStatus,
-    ScanCandidate, ScanSummary, SecretStatus, SyncSummary, UpdateGameInput,
+    ScanCandidate, ScanSummary, SecretStatus, SyncSummary, UpdateGameInput, WindowBehaviorSettings,
 };
 use crate::db::Database;
 use crate::integrations::secrets::{
@@ -20,7 +20,8 @@ use crate::runtime::launcher::{launch_game_process, open_folder_in_explorer};
 use crate::runtime::tracker::PlaytimeTracker;
 use crate::runtime::updater::{self, UpdateInfo};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -29,7 +30,22 @@ use tauri_plugin_opener::OpenerExt;
 pub struct AppState {
     pub db: Arc<Database>,
     pub tracker: Arc<PlaytimeTracker>,
-    pub just_updated_version: std::sync::Mutex<Option<String>>,
+    pub just_updated_version: Mutex<Option<String>>,
+    pub window_settings: RwLock<WindowBehaviorSettings>,
+    pub restore_guard_until: Mutex<Instant>,
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut until) = state.restore_guard_until.lock() {
+            *until = Instant::now() + Duration::from_millis(450);
+        }
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -214,10 +230,19 @@ async fn launch_game(
         record_local_playtime,
     );
 
-    // Minimize GameLauncher smoothly when a game launches so WebView2 releases GPU/fullscreen focus
+    // Minimize or hide GameLauncher smoothly when a game launches so WebView2 releases GPU/fullscreen focus
     // (prevents D3D12/Vulkan black-screen contention on hybrid GPUs and reduces RAM/GPU usage).
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.minimize();
+        let minimize_to_tray = state
+            .window_settings
+            .read()
+            .map(|s| s.minimize_to_tray)
+            .unwrap_or(false);
+        if minimize_to_tray {
+            let _ = win.hide();
+        } else {
+            let _ = win.minimize();
+        }
     }
 
     state
@@ -442,12 +467,20 @@ async fn enrich_missing_metadata(
     only_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
     let games = state.db.list_games(false)?;
-    let max_count = limit.unwrap_or(20);
     let force_art = force_artwork.unwrap_or(false);
-    let has_sgdb = has_secret(KEY_STEAMGRIDDB_API);
+    let max_count = limit.unwrap_or(if force_art { 1000 } else { 400 });
     let id_filter: Option<std::collections::HashSet<String>> =
         only_ids.map(|v| v.into_iter().collect());
-    let mut updated = 0usize;
+
+    // One-time automatic migration: upgrade legacy unlocked fan-art `steamgriddb.com` rows
+    // to official publisher artwork (Steam CDN / Epic / Microsoft Store / GOG)!
+    let needs_official_migration = state
+        .db
+        .get_setting("artwork_official_v1")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("done");
 
     let mut targets: Vec<GameRecord> = games
         .into_iter()
@@ -458,19 +491,33 @@ async fn enrich_missing_metadata(
                 }
             }
             if force_art {
-                return true;
+                return !g.metadata.artwork_locked;
             }
-            // True cache discipline: once a game has been enriched (`updated_at.is_some()`),
-            // never re-fetch it on startup just because Metacritic/HLTB had no entry for it!
-            // Only enrich brand-new uncached games (or installed games upgrading to SteamGridDB).
             let never_enriched = g.metadata.updated_at.is_none();
-            let needs_sgdb_upgrade =
-                has_sgdb && g.is_installed && g.metadata.steamgriddb_id.is_none();
-            never_enriched || needs_sgdb_upgrade
+            let missing_cached_cover = !g.metadata.artwork_locked
+                && g.metadata
+                    .cover_local_path
+                    .as_deref()
+                    .map(|p| !Path::new(p).is_file())
+                    .unwrap_or(true);
+            let missing_installed_hero = g.is_installed
+                && !g.metadata.artwork_locked
+                && g.metadata
+                    .hero_local_path
+                    .as_deref()
+                    .map(|p| !Path::new(p).is_file())
+                    .unwrap_or(true);
+            let legacy_fanart = needs_official_migration
+                && !g.metadata.artwork_locked
+                && g.metadata
+                    .cover_url
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains("steamgriddb.com"));
+            never_enriched || missing_cached_cover || missing_installed_hero || legacy_fanart
         })
         .collect();
 
-    // Always enrich installed & favorite games first so the active library populates immediately
+    // Always upgrade installed & favorite games first so the active view updates immediately
     targets.sort_by(|a, b| {
         b.is_installed
             .cmp(&a.is_installed)
@@ -478,17 +525,35 @@ async fn enrich_missing_metadata(
     });
     targets.truncate(max_count);
 
-    for game in targets {
-        // Only cache heavy Hero/Logo banners on disk for installed games during batch runs
-        let cache_heavy = game.is_installed || force_art;
-        if let Ok(enriched) =
-            metadata::enrich_game_with_options(&state.db, &game, cache_heavy).await
-        {
-            updated += 1;
-            let _ = app.emit("game-metadata-updated", &enriched);
+    // Run 5 concurrent enrichment workers so upgrading hundreds of games finishes quickly
+    let mut updated = 0usize;
+    for chunk in targets.chunks(5) {
+        let mut handles = Vec::with_capacity(chunk.len());
+        for game in chunk {
+            let db_ref = Arc::clone(&state.db);
+            let app_ref = app.clone();
+            let game_owned = game.clone();
+            let cache_heavy = game.is_installed;
+            handles.push(tokio::spawn(async move {
+                if let Ok(enriched) =
+                    metadata::enrich_game_with_options(&db_ref, &game_owned, cache_heavy).await
+                {
+                    let _ = app_ref.emit("game-metadata-updated", &enriched);
+                    return true;
+                }
+                false
+            }));
         }
-        // Polite delay to avoid rate-limiting external services
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        for h in handles {
+            if matches!(h.await, Ok(true)) {
+                updated += 1;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+
+    if needs_official_migration && id_filter.is_none() {
+        let _ = state.db.set_setting("artwork_official_v1", "done");
     }
 
     Ok(updated)
@@ -723,6 +788,28 @@ fn get_just_updated_version(state: State<'_, AppState>) -> Option<String> {
         .and_then(|mut g| g.take())
 }
 
+#[tauri::command]
+fn get_window_behavior_settings(
+    state: State<'_, AppState>,
+) -> Result<WindowBehaviorSettings, String> {
+    if let Ok(guard) = state.window_settings.read() {
+        return Ok(guard.clone());
+    }
+    state.db.get_window_behavior_settings()
+}
+
+#[tauri::command]
+fn save_window_behavior_settings(
+    state: State<'_, AppState>,
+    settings: WindowBehaviorSettings,
+) -> Result<WindowBehaviorSettings, String> {
+    let saved = state.db.save_window_behavior_settings(&settings)?;
+    if let Ok(mut guard) = state.window_settings.write() {
+        *guard = saved.clone();
+    }
+    Ok(saved)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Handle --wait-pid & cleanup .old.exe BEFORE single-instance mutex initializes!
@@ -740,26 +827,27 @@ pub fn run() {
     }
 
     let database = Database::init().expect("SQLite veritabanı başlatılamadı");
+    let initial_window_settings = database
+        .get_window_behavior_settings()
+        .unwrap_or_default();
     let state = AppState {
         db: Arc::new(database),
         tracker: Arc::new(PlaytimeTracker::new()),
-        just_updated_version: std::sync::Mutex::new(just_updated),
+        just_updated_version: Mutex::new(just_updated),
+        window_settings: RwLock::new(initial_window_settings),
+        restore_guard_until: Mutex::new(Instant::now() + Duration::from_millis(1200)),
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // If user clicks GameLauncher while it's already open or in tray, wake & focus it instead of launching a 2nd process!
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
-            // Lightweight system tray so GameLauncher can stay asleep while gaming
+            // Lightweight system tray so GameLauncher can stay asleep while gaming or minimized/closed to tray
             let show_item = MenuItem::with_id(app, "show", "GameLauncher'ı Göster", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -769,13 +857,12 @@ pub fn run() {
                 .tooltip("GameLauncher")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "quit" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let _ = st.tracker.stop_tracking(&st.db);
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -787,11 +874,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 });
 
@@ -800,8 +883,10 @@ pub fn run() {
             }
             let _ = tray.build(app);
 
-            // Force-show and focus the main window even if spawned from a hidden shell
+            // Always open cleanly maximized (centered restore fallback for high-DPI displays)
             if let Some(win) = app.get_webview_window("main") {
+                let _ = win.center();
+                let _ = win.maximize();
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
@@ -810,13 +895,51 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Keep app in tray when a game is actively being tracked so playtime is never lost
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                if state.tracker.current_status().is_some() {
-                    let _ = window.hide();
-                    api.prevent_close();
+            // Only apply tray hide/close rules to the primary launcher window (never OAuth popups!)
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let state = window.state::<AppState>();
+                    let close_action = state
+                        .window_settings
+                        .read()
+                        .map(|s| s.close_action.clone())
+                        .unwrap_or_else(|_| "exit".to_string());
+                    if close_action == "tray" {
+                        let _ = window.hide();
+                        api.prevent_close();
+                    } else {
+                        let _ = state.tracker.stop_tracking(&state.db);
+                        window.app_handle().exit(0);
+                    }
                 }
+                WindowEvent::Resized(size) => {
+                    let state = window.state::<AppState>();
+                    let minimize_to_tray = state
+                        .window_settings
+                        .read()
+                        .map(|s| s.minimize_to_tray)
+                        .unwrap_or(false);
+                    if !minimize_to_tray {
+                        return;
+                    }
+                    let in_restore_guard = state
+                        .restore_guard_until
+                        .lock()
+                        .map(|until| Instant::now() < *until)
+                        .unwrap_or(false);
+                    if in_restore_guard {
+                        return;
+                    }
+                    let is_minimized = (size.width == 0 && size.height == 0)
+                        || window.is_minimized().unwrap_or(false);
+                    if is_minimized && window.is_visible().unwrap_or(false) {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -868,6 +991,8 @@ pub fn run() {
             check_for_updates,
             install_app_update,
             get_just_updated_version,
+            get_window_behavior_settings,
+            save_window_behavior_settings,
         ])
         .run(tauri::generate_context!())
         .expect("GameLauncher başlatılırken hata oluştu");

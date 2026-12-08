@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
@@ -160,9 +160,7 @@ impl PlaytimeTracker {
             let _ = app.emit("game-session-ended", &game_id);
 
             // Gently restore GameLauncher window when the game closes
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-            }
+            crate::show_main_window(&app);
         });
     }
 

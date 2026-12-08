@@ -8,6 +8,7 @@ use crate::db::Database;
 use artwork::ArtworkOption;
 use reqwest::Client;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -34,8 +35,8 @@ pub fn shared_http_client() -> Result<&'static Client, String> {
         .ok_or_else(|| "HTTP istemcisi başlatılamadı".to_string())
 }
 
-/// Searches zero-API-key public artwork sources (Steam, GOG, Microsoft Store, Wikipedia, plus
-/// optional SteamGridDB) for the 1-click Visual Artwork & Edition Picker.
+/// Searches zero-API-key public artwork sources (Steam, Epic Store, GOG, Microsoft Store,
+/// Wikipedia, plus optional SteamGridDB) for the 1-click Visual Artwork & Edition Picker.
 pub async fn search_artwork_for_query(
     query: &str,
     year_hint: Option<i32>,
@@ -113,17 +114,20 @@ pub async fn apply_selected_artwork(
         .ok_or_else(|| "Oyun görseli kaydedildikten sonra bulunamadı".to_string())
 }
 
-/// Enriches a single game with Cover Art, Splash Art (Hero), Logo,
-/// Metacritic score, description/genres, and HowLongToBeat (Main, Extra, 100%) hours.
+/// Enriches a single game with verified finest Cover Art (2:3), Hero Banner (16:9 / ultrawide),
+/// transparent PNG Logo, Metacritic score, description/genres, and HowLongToBeat hours.
 pub async fn enrich_game(db: &Database, game: &GameRecord) -> Result<GameRecord, String> {
     enrich_game_with_options(db, game, true).await
 }
 
-/// Enriches a game using our 3-layer zero-API-key, year/remake-aware artwork pipeline:
-/// - Layer 1: Respects `artwork_locked` and preserves verified store covers (Steam/Epic/Xbox/GOG).
-/// - Layer 2: Uses PE compile year / release year to prevent remake vs original mismatches.
-/// - Layer 3: Falls back to free multi-source catalogs (GOG/Microsoft Store/Wikipedia) for
-///   non-Steam exclusives like Escape from Tarkov, Valorant, League of Legends, Battle.net, etc.
+/// Automatic "En Seçkin Fotoğraflar" Curated Enrichment Pipeline:
+/// - Independently evaluates candidate Covers, Heroes, and Logos across Steam CDN, official Store
+///   catalogs (Epic/Xbox/GOG), Epic Public GraphQL, Microsoft Store DisplayCatalog, GOG Catalog,
+///   Wikipedia, and optional SteamGridDB.
+/// - Inspects REAL PNG/JPEG/WebP pixel dimensions & aspect ratios in memory (rejects 404s,
+///   blurry thumbnails, and wrong aspect ratios!) and caches the highest-quality verified photo
+///   with a cache-busted filename.
+/// - Strictly respects `artwork_locked` so user-picked covers/banners are NEVER overwritten.
 pub async fn enrich_game_with_options(
     db: &Database,
     game: &GameRecord,
@@ -140,7 +144,7 @@ pub async fn enrich_game_with_options(
     let year_hint = artwork::infer_game_release_year(game);
     let artwork_locked = game.metadata.artwork_locked;
 
-    // Fetch SteamGridDB (optional if user set a key), Metacritic/Steam/IGDB, and HLTB concurrently
+    // 1. Fetch Steam/Metacritic/IGDB, optional SteamGridDB, and HLTB concurrently
     let (sgdb_res, mc_res, hltb_res) = tokio::join!(
         steamgriddb::fetch_steamgriddb_assets(client, &game.title, steam_appid, year_hint),
         metacritic::fetch_metacritic_and_details(client, &game.title, steam_appid, year_hint),
@@ -149,8 +153,11 @@ pub async fn enrich_game_with_options(
 
     let mut merged = GameMetadata::default();
     let mut repaired_steam_title: Option<String> = None;
+    let mut resolved_steam_appid: Option<String> = steam_appid.map(|s| s.to_string());
+    let mut cinematic_fallback_hero: Option<String> = None;
 
-    if let Some((mc, official_steam_name)) = mc_res {
+    if let Some(mc_out) = mc_res {
+        let mc = mc_out.meta;
         merged.igdb_id = mc.igdb_id;
         merged.metacritic_score = mc.metacritic_score;
         merged.metacritic_url = mc.metacritic_url;
@@ -162,20 +169,11 @@ pub async fn enrich_game_with_options(
         merged.cover_url = mc.cover_url;
         merged.hero_url = mc.hero_url;
         merged.logo_url = mc.logo_url;
-        repaired_steam_title = official_steam_name;
-    }
-
-    // Layer 1 protection: if Epic / Xbox / GOG already provided an official store cover URL,
-    // keep that exact edition's cover instead of letting a title-guessed Steam match override it!
-    let has_authoritative_store_cover =
-        matches!(game.source.as_str(), "epic" | "xbox" | "gog") && game.metadata.cover_url.is_some();
-    if has_authoritative_store_cover {
-        merged.cover_url = game.metadata.cover_url.clone();
-    }
-    let has_authoritative_store_hero =
-        matches!(game.source.as_str(), "epic" | "xbox" | "gog") && game.metadata.hero_url.is_some();
-    if has_authoritative_store_hero {
-        merged.hero_url = game.metadata.hero_url.clone();
+        repaired_steam_title = mc_out.official_steam_name;
+        if resolved_steam_appid.is_none() {
+            resolved_steam_appid = mc_out.resolved_steam_appid;
+        }
+        cinematic_fallback_hero = mc_out.cinematic_fallback_hero;
     }
 
     // Automatically repair Steam placeholder or raw-folder titles
@@ -198,40 +196,8 @@ pub async fn enrich_game_with_options(
         }
     }
 
-    // Optional SteamGridDB override (when user has configured a key and artwork isn't locked)
-    if !artwork_locked {
-        if let Some(sg) = sgdb_res {
-            merged.steamgriddb_id = sg.steamgriddb_id;
-            if sg.cover_url.is_some() && !has_authoritative_store_cover {
-                merged.cover_url = sg.cover_url;
-            }
-            if sg.hero_url.is_some() && !has_authoritative_store_hero {
-                merged.hero_url = sg.hero_url;
-            }
-            if sg.logo_url.is_some() {
-                merged.logo_url = sg.logo_url;
-            }
-        }
-    }
-
-    // Layer 3 zero-API-key fallback for non-Steam exclusives (Escape from Tarkov, Valorant, LoL,
-    // Battle.net, EA, Ubisoft, custom games) when cover or hero is still missing!
-    if !artwork_locked
-        && (merged.cover_url.is_none() && game.metadata.cover_url.is_none()
-            || (merged.hero_url.is_none() && game.metadata.hero_url.is_none()))
-    {
-        if let Some(best) = artwork::find_best_zero_api_artwork(client, &game.title, year_hint).await
-        {
-            if merged.cover_url.is_none() && game.metadata.cover_url.is_none() {
-                merged.cover_url = best.cover_url;
-            }
-            if merged.hero_url.is_none() && game.metadata.hero_url.is_none() {
-                merged.hero_url = best.hero_url;
-            }
-            if merged.logo_url.is_none() && game.metadata.logo_url.is_none() {
-                merged.logo_url = best.logo_url;
-            }
-        }
+    if let Some(ref sg) = sgdb_res {
+        merged.steamgriddb_id = sg.steamgriddb_id;
     }
 
     if let Some(h) = hltb_res {
@@ -240,25 +206,206 @@ pub async fn enrich_game_with_options(
         merged.hltb_completionist_hours = h.completionist_hours;
     }
 
-    // Cache cover locally (and hero/logo for installed or explicitly opened games)
+    // 2. Curated Automatic Best-of-Each-Slot Artwork Selection (when not user-locked)
     if !artwork_locked {
-        let effective_cover = merged.cover_url.clone().or_else(|| game.metadata.cover_url.clone());
-        let effective_hero = merged.hero_url.clone().or_else(|| game.metadata.hero_url.clone());
-        let effective_logo = merged.logo_url.clone().or_else(|| game.metadata.logo_url.clone());
+        let mut cover_candidates: Vec<String> = Vec::new();
+        let mut hero_candidates: Vec<String> = Vec::new();
+        let mut logo_candidates: Vec<String> = Vec::new();
 
-        if let Some(ref url) = effective_cover {
-            merged.cover_local_path =
-                download_to_cache(client, &db.cache_dir, &game.id, "cover", url).await;
+        let push_unique = |list: &mut Vec<String>, opt: Option<String>| {
+            if let Some(u) = opt.map(|s| s.trim().to_string()).filter(|s| s.starts_with("http")) {
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+                    list.push(u);
+                }
+            }
+        };
+
+        // Priority 1: Verified OFFICIAL publisher artwork already captured directly from
+        // Epic / Xbox / GOG store APIs (NEVER re-accept legacy fan-made `steamgriddb.com` URLs here!)
+        let is_store_authoritative = matches!(game.source.as_str(), "epic" | "xbox" | "gog");
+        if is_store_authoritative {
+            if game
+                .metadata
+                .cover_url
+                .as_deref()
+                .is_some_and(is_official_store_cdn_url)
+            {
+                push_unique(&mut cover_candidates, game.metadata.cover_url.clone());
+            }
+            if game
+                .metadata
+                .hero_url
+                .as_deref()
+                .is_some_and(is_official_store_cdn_url)
+            {
+                push_unique(&mut hero_candidates, game.metadata.hero_url.clone());
+            }
+            if game
+                .metadata
+                .logo_url
+                .as_deref()
+                .is_some_and(is_official_store_cdn_url)
+            {
+                push_unique(&mut logo_candidates, game.metadata.logo_url.clone());
+            }
         }
-        if cache_heavy_artwork {
-            if let Some(ref url) = effective_hero {
-                merged.hero_local_path =
-                    download_to_cache(client, &db.cache_dir, &game.id, "hero", url).await;
+
+        // Priority 2: Official Steam Publisher CDN (authentic 600x900 vertical box art,
+        // 1920x620 / 3840x1240 widescreen hero banner, and official transparent PNG logo!)
+        if let Some(ref aid) = resolved_steam_appid {
+            push_unique(
+                &mut cover_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/library_600x900_2x.jpg"
+                )),
+            );
+            push_unique(
+                &mut cover_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/library_600x900.jpg"
+                )),
+            );
+            push_unique(
+                &mut hero_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/library_hero.jpg"
+                )),
+            );
+            push_unique(&mut hero_candidates, cinematic_fallback_hero.clone());
+            push_unique(
+                &mut logo_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/logo.png"
+                )),
+            );
+        } else {
+            push_unique(&mut cover_candidates, merged.cover_url.clone());
+            push_unique(&mut hero_candidates, merged.hero_url.clone());
+            push_unique(&mut logo_candidates, merged.logo_url.clone());
+        }
+
+        // Priority 3: Official Multi-Store Public Catalogs (Epic Store Public GraphQL, Microsoft
+        // Store DisplayCatalog, GOG Catalog) for non-Steam / multiplatform titles (e.g., Alan Wake 2,
+        // Minecraft, Riot, Battle.net, EA, Ubisoft, Battlestate, GOG, Xbox).
+        let need_multi_source = resolved_steam_appid.is_none()
+            || is_store_authoritative
+            || cover_candidates.is_empty()
+            || (cache_heavy_artwork && (hero_candidates.is_empty() || logo_candidates.is_empty()));
+
+        if need_multi_source {
+            let multi_opts = artwork::find_top_zero_api_artwork(client, &game.title, year_hint).await;
+            for opt in multi_opts {
+                // Keep official store catalogs ahead of community/Wikipedia fallbacks
+                if opt.source != "SteamGridDB" && opt.source != "Wikipedia" {
+                    push_unique(&mut cover_candidates, opt.cover_url);
+                    push_unique(&mut hero_candidates, opt.hero_url);
+                    push_unique(&mut logo_candidates, opt.logo_url);
+                }
             }
-            if let Some(ref url) = effective_logo {
-                merged.logo_local_path =
-                    download_to_cache(client, &db.cache_dir, &game.id, "logo", url).await;
+        }
+
+        // Priority 4: Optional SteamGridDB (`styles=official` first) as clean fallback for games
+        // without official Steam/Epic/Xbox/GOG publisher assets (e.g. PES 2013, LoL, TFT, Tarkov, retro)
+        if let Some(sg) = sgdb_res {
+            push_unique(&mut cover_candidates, sg.cover_url);
+            push_unique(&mut hero_candidates, sg.hero_url);
+            push_unique(&mut logo_candidates, sg.logo_url);
+        }
+
+        // Priority 5: Steam widescreen fallback + Wikipedia fallback (last resort if no 2:3 poster exists)
+        if let Some(ref aid) = resolved_steam_appid {
+            push_unique(
+                &mut hero_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/capsule_616x353.jpg"
+                )),
+            );
+            push_unique(
+                &mut hero_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/header.jpg"
+                )),
+            );
+            push_unique(
+                &mut cover_candidates,
+                Some(format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{aid}/header.jpg"
+                )),
+            );
+        }
+        if cover_candidates.is_empty() {
+            let wiki_opts = artwork::find_top_zero_api_artwork(client, &game.title, year_hint).await;
+            for opt in wiki_opts {
+                push_unique(&mut cover_candidates, opt.cover_url);
+                push_unique(&mut hero_candidates, opt.hero_url);
             }
+        }
+
+        // Select & verify the single finest Cover (2:3 portrait, high-res, HTTP 200)
+        // and Hero + Logo in parallel!
+        let (best_cover, best_hero, best_logo) = tokio::join!(
+            select_and_cache_best_asset(
+                client,
+                &db.cache_dir,
+                &game.id,
+                AssetKind::Cover,
+                &cover_candidates,
+            ),
+            async {
+                if cache_heavy_artwork {
+                    select_and_cache_best_asset(
+                        client,
+                        &db.cache_dir,
+                        &game.id,
+                        AssetKind::Hero,
+                        &hero_candidates,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            },
+            async {
+                if cache_heavy_artwork {
+                    select_and_cache_best_asset(
+                        client,
+                        &db.cache_dir,
+                        &game.id,
+                        AssetKind::Logo,
+                        &logo_candidates,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        );
+
+        if let Some((url, local_path)) = best_cover {
+            merged.cover_url = Some(url);
+            merged.cover_local_path = Some(local_path);
+        } else {
+            merged.cover_url = cover_candidates.into_iter().next();
+        }
+
+        if let Some((url, local_path)) = best_hero {
+            merged.hero_url = Some(url);
+            merged.hero_local_path = Some(local_path);
+        } else if !cache_heavy_artwork {
+            merged.hero_url = hero_candidates.into_iter().next();
+        } else {
+            // Never save a broken 404 hero URL when we actively verified candidates
+            merged.hero_url = None;
+        }
+
+        if let Some((url, local_path)) = best_logo {
+            merged.logo_url = Some(url);
+            merged.logo_local_path = Some(local_path);
+        } else if !cache_heavy_artwork {
+            merged.logo_url = logo_candidates.into_iter().next();
+        } else {
+            // Never save a broken 404 logo.png URL
+            merged.logo_url = None;
         }
     }
 
@@ -266,6 +413,170 @@ pub async fn enrich_game_with_options(
 
     db.get_game(&game.id)?
         .ok_or_else(|| "Oyun metadata güncellemesi sonrası bulunamadı".to_string())
+}
+
+#[derive(Copy, Clone)]
+enum AssetKind {
+    Cover,
+    Hero,
+    Logo,
+}
+
+impl AssetKind {
+    fn tag(self) -> &'static str {
+        match self {
+            AssetKind::Cover => "cover",
+            AssetKind::Hero => "hero",
+            AssetKind::Logo => "logo",
+        }
+    }
+
+    fn evaluate(self, bytes: &[u8]) -> Option<(i32, bool)> {
+        match self {
+            AssetKind::Cover => artwork::evaluate_cover_quality(bytes),
+            AssetKind::Hero => artwork::evaluate_hero_quality(bytes),
+            AssetKind::Logo => artwork::evaluate_logo_quality(bytes),
+        }
+    }
+}
+
+/// Evaluates up to 6 prioritized image URLs, verifies HTTP 200 + real pixel dimensions &
+/// ideal aspect ratio, short-circuits immediately on the first AAA-grade match, and writes
+/// the winning photo straight to `media_cache` with a cache-busting hash filename.
+async fn select_and_cache_best_asset(
+    client: &Client,
+    cache_dir: &Path,
+    game_id: &str,
+    kind: AssetKind,
+    candidates: &[String],
+) -> Option<(String, String)> {
+    let mut best: Option<(i32, String, Vec<u8>)> = None;
+    let mut tried = HashSet::new();
+
+    for url in candidates.iter().take(6) {
+        if !tried.insert(url.to_lowercase()) {
+            continue;
+        }
+
+        // Fast-path: if this exact hashed candidate is already cached and passes AAA quality, reuse it!
+        let ext = detect_url_ext(url);
+        let h = short_url_hash(url);
+        let existing = cache_dir.join(format!("{game_id}_{}_{h}.{ext}", kind.tag()));
+        if existing.is_file() {
+            if let Ok(bytes) = fs::read(&existing) {
+                if let Some((score, is_aaa)) = kind.evaluate(&bytes) {
+                    if is_aaa {
+                        return Some((url.clone(), existing.to_string_lossy().to_string()));
+                    }
+                    if best.as_ref().map(|(bs, _, _)| score > *bs).unwrap_or(true) {
+                        best = Some((score, url.clone(), bytes));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some(bytes) = fetch_image_bytes(client, url).await else {
+            continue;
+        };
+        let Some((score, is_aaa)) = kind.evaluate(&bytes) else {
+            continue;
+        };
+
+        if is_aaa {
+            // AAA-grade photo confirmed! Cache immediately and return without extra network calls.
+            return write_verified_asset(cache_dir, game_id, kind, url, &bytes);
+        }
+
+        if best.as_ref().map(|(bs, _, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, url.clone(), bytes));
+        }
+    }
+
+    let (_, win_url, win_bytes) = best?;
+    write_verified_asset(cache_dir, game_id, kind, &win_url, &win_bytes)
+}
+
+fn write_verified_asset(
+    cache_dir: &Path,
+    game_id: &str,
+    kind: AssetKind,
+    url: &str,
+    bytes: &[u8],
+) -> Option<(String, String)> {
+    let ext = detect_bytes_ext(bytes, url);
+    let h = short_url_hash(url);
+    let target = cache_dir.join(format!("{game_id}_{}_{h}.{ext}", kind.tag()));
+
+    // Clean up older/lower-quality variants for this slot (preserving `target` if already written)
+    let prefix = format!("{game_id}_{}", kind.tag());
+    if let Ok(entries) = fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p != target {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(&prefix) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    if !target.exists() {
+        fs::write(&target, bytes).ok()?;
+    }
+    Some((url.to_string(), target.to_string_lossy().to_string()))
+}
+
+fn detect_url_ext(url: &str) -> &'static str {
+    let l = url.to_lowercase();
+    if l.contains(".png") {
+        "png"
+    } else if l.contains(".webp") {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
+fn detect_bytes_ext(bytes: &[u8], url: &str) -> &'static str {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        "png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        "jpg"
+    } else {
+        detect_url_ext(url)
+    }
+}
+
+async fn fetch_image_bytes(client: &Client, url: &str) -> Option<Vec<u8>> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_CACHED_IMAGE_BYTES {
+            return None;
+        }
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 512 || bytes.len() > MAX_CACHED_IMAGE_BYTES {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
+fn is_official_store_cdn_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("steamstatic.com")
+        || lower.contains("akamaihd.net/steam")
+        || lower.contains("epicgames.com")
+        || lower.contains("store-images.s-microsoft.com")
+        || lower.contains("gog-statics.com")
+        || lower.contains("gog.com")
 }
 
 fn short_url_hash(s: &str) -> String {
@@ -315,56 +626,10 @@ async fn download_to_cache_hashed(
     kind: &str,
     url: &str,
 ) -> Option<String> {
-    let ext = if url.to_lowercase().contains(".png") {
-        "png"
-    } else if url.to_lowercase().contains(".webp") {
-        "webp"
-    } else {
-        "jpg"
-    };
+    let bytes = fetch_image_bytes(client, url).await?;
+    let ext = detect_bytes_ext(&bytes, url);
     let h = short_url_hash(url);
     let target = cache_dir.join(format!("{game_id}_{kind}_{h}.{ext}"));
-    download_url_to_path(client, url, &target).await
-}
-
-async fn download_to_cache(
-    client: &Client,
-    cache_dir: &Path,
-    game_id: &str,
-    kind: &str,
-    url: &str,
-) -> Option<String> {
-    let ext = if url.to_lowercase().contains(".png") {
-        "png"
-    } else if url.to_lowercase().contains(".webp") {
-        "webp"
-    } else {
-        "jpg"
-    };
-
-    let target = cache_dir.join(format!("{game_id}_{kind}.{ext}"));
-    if target.exists() && target.metadata().map(|m| m.len() > 512).unwrap_or(false) {
-        return Some(target.to_string_lossy().to_string());
-    }
-
-    download_url_to_path(client, url, &target).await
-}
-
-async fn download_url_to_path(client: &Client, url: &str, target: &Path) -> Option<String> {
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_CACHED_IMAGE_BYTES {
-            return None;
-        }
-    }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 512 || bytes.len() > MAX_CACHED_IMAGE_BYTES {
-        return None;
-    }
-
-    fs::write(target, &bytes).ok()?;
+    fs::write(&target, &bytes).ok()?;
     Some(target.to_string_lossy().to_string())
 }

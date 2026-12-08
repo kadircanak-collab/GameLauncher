@@ -1,5 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AppWindow,
+  ArrowDownToLine,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -8,6 +10,8 @@ import {
   KeyRound,
   Lock,
   LogIn,
+  Minimize2,
+  Power,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -25,6 +29,7 @@ export function SettingsView() {
     accounts,
     secretStatus,
     dismissedCount,
+    windowSettings,
     isScanning,
     updateInfo,
     isCheckingUpdate,
@@ -34,6 +39,7 @@ export function SettingsView() {
     refreshGames,
     enrichAllMissing,
     restoreDismissedGames,
+    updateWindowSettings,
     checkForUpdates,
     installUpdate,
     showToast,
@@ -346,6 +352,128 @@ export function SettingsView() {
           giriş pencereleriyle bağlan; bilgisayarında yüklü olmayan tüm oyunların da kütüphanene
           eklensin.
         </p>
+      </div>
+
+      {/* Window & System Tray Behavior Settings Card */}
+      <div className="bg-[#172029] border border-[#232f3d] rounded-lg p-5 space-y-4">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <AppWindow className="w-4 h-4 text-[#3898db]" />
+            <h2 className="text-sm font-bold text-[#e6edf5]">Pencere ve Sistem Tepsisi</h2>
+          </div>
+          <span className="text-[11px] text-[#5f7489]">Anında uygulanır ve kaydedilir</span>
+        </div>
+
+        {/* Close Button (X) Behavior */}
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-[#c4d3e2]">
+            Kapatma (X) Düğmesine Basıldığında
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => updateWindowSettings({ closeAction: "tray" })}
+              className={`text-left rounded-md p-3.5 border transition-all cursor-pointer flex items-start gap-3 ${
+                windowSettings.closeAction === "tray"
+                  ? "bg-[#122638] border-[#3898db] shadow-[0_0_0_1px_rgba(56,152,219,0.25)]"
+                  : "bg-[#0c1015] border-[#202b38] hover:border-[#2e4054]"
+              }`}
+            >
+              <ArrowDownToLine
+                className={`w-4 h-4 mt-0.5 shrink-0 ${
+                  windowSettings.closeAction === "tray" ? "text-[#4da8e8]" : "text-[#6f859b]"
+                }`}
+              />
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-[#e6edf5]">
+                    Sistem Tepsisine Gizle
+                  </span>
+                  {windowSettings.closeAction === "tray" && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#3898db]/20 text-[#4da8e8]">
+                      Aktif
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#8ea3b8] leading-relaxed">
+                  Pencere kapanır ama GameLauncher arka planda sistem tepsisinde çalışmaya devam
+                  eder.
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateWindowSettings({ closeAction: "exit" })}
+              className={`text-left rounded-md p-3.5 border transition-all cursor-pointer flex items-start gap-3 ${
+                windowSettings.closeAction === "exit"
+                  ? "bg-[#122638] border-[#3898db] shadow-[0_0_0_1px_rgba(56,152,219,0.25)]"
+                  : "bg-[#0c1015] border-[#202b38] hover:border-[#2e4054]"
+              }`}
+            >
+              <Power
+                className={`w-4 h-4 mt-0.5 shrink-0 ${
+                  windowSettings.closeAction === "exit" ? "text-[#4da8e8]" : "text-[#6f859b]"
+                }`}
+              />
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-[#e6edf5]">
+                    Uygulamayı Tamamen Kapat
+                  </span>
+                  {windowSettings.closeAction === "exit" && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#3898db]/20 text-[#4da8e8]">
+                      Aktif
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#8ea3b8] leading-relaxed">
+                  X düğmesine basıldığında GameLauncher ve arka plan süreci tamamen sonlandırılır.
+                </p>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        {/* Minimize (_) Button Behavior */}
+        <div className="bg-[#0c1015] border border-[#202b38] rounded-md p-3.5 flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <Minimize2
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                windowSettings.minimizeToTray ? "text-[#4da8e8]" : "text-[#6f859b]"
+              }`}
+            />
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-[#e6edf5]">
+                Küçültüldüğünde Sistem Tepsisine Gizle
+              </div>
+              <p className="text-[11px] text-[#8ea3b8] leading-relaxed">
+                Açıkken pencereyi küçülttüğünde görev çubuğu yerine sistem tepsisine gizlenir.
+                Tepsi simgesine tıklayarak anında geri açabilirsin.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={windowSettings.minimizeToTray}
+            onClick={() =>
+              updateWindowSettings({ minimizeToTray: !windowSettings.minimizeToTray })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+              windowSettings.minimizeToTray
+                ? "bg-[#3898db] border-[#4da8e8]"
+                : "bg-[#1a2430] border-[#2a3b4e]"
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                windowSettings.minimizeToTray ? "translate-x-5" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
       </div>
 
       {/* Hardened Security Architecture Banner */}
@@ -1072,7 +1200,7 @@ export function SettingsView() {
               <Download className="w-4 h-4 text-[#3898db]" />
               <h2 className="text-sm font-bold text-[#e6edf5]">Uygulama Güncellemeleri</h2>
               <span className="px-2 py-0.5 rounded bg-[#0c1015] border border-[#202b38] text-[11px] font-mono text-[#8ea3b8]">
-                v{updateInfo?.currentVersion ?? "0.2.13"}
+                v{updateInfo?.currentVersion ?? "0.2.17"}
               </span>
               {updateInfo?.updateAvailable && (
                 <span className="px-2 py-0.5 rounded bg-[#5ba32b]/20 border border-[#5ba32b]/45 text-[11px] font-semibold text-[#9de66a]">
